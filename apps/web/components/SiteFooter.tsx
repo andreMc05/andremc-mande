@@ -60,8 +60,14 @@ export function SiteFooter() {
       </div>
       <div className="page-shell border-t border-line/50 py-4 text-xs text-ink-muted">
         <p className="m-0">
-          © 2026 {siteConfig.name}. Shop privacy/legal pages arrive with
-          commerce.
+          © 2026 {siteConfig.name}.{" "}
+          <Link href="/shop/policies/privacy-policy" className="hover:text-lake">
+            Privacy
+          </Link>{" "}
+          ·{" "}
+          <Link href="/shop/policies/terms-of-service" className="hover:text-lake">
+            Terms
+          </Link>
         </p>
       </div>
     </footer>

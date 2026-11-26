@@ -8,7 +8,7 @@ Personal portfolio for **Andre McGruder** — projects, skills, dual blogs (dev 
 - **Workspace:** pnpm (no Turborepo yet)
 - **Content:** hand-rolled MDX + Zod + `next-mdx-remote/rsc` (step 2)
 - **APIs:** Vercel Route Handlers first; AWS CDK stacks later under `infra/cdk`
-- **Shop:** headless Shopify + Printify (content later)
+- **Shop:** headless Shopify (Storefront API, server-only) + Printify fulfillment — see HOWTO.md → Shop
 
 ## Commands
 

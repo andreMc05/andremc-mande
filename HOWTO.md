@@ -103,6 +103,60 @@ After editing MDX/JSON, refresh the browser. If a page looks stale, restart `pnp
 
 ---
 
+## Shop (headless Shopify + Printify)
+
+The shop lives under `/shop` and talks to Shopify's Storefront API from the server only.
+Without Shopify env vars it shows a "shop opens soon" page, so local dev works with no setup.
+
+### Env vars (`apps/web/.env.local` and Vercel)
+
+| Key | Where to find it |
+|-----|------------------|
+| `SHOPIFY_STORE_DOMAIN` | `your-store.myshopify.com` |
+| `SHOPIFY_STOREFRONT_PRIVATE_TOKEN` | Shopify admin → Headless channel → your storefront → **private** token |
+| `SHOPIFY_API_VERSION` | Defaults to `2026-10` |
+| `SHOPIFY_CHECKOUT_DOMAIN` | Your checkout subdomain, e.g. `checkout.andremcmade.com` |
+| `SHOPIFY_WEBHOOK_SECRET` | Settings → Notifications → Webhooks (signing secret) |
+
+Never prefix these with `NEXT_PUBLIC_`. No Shopify token is sent to the browser.
+
+### Run against a local mock (no Shopify account needed)
+
+```bash
+# terminal 1
+pnpm --filter @andremcmade/web shop:mock      # http://localhost:4010/graphql
+
+# terminal 2
+SHOPIFY_STORE_DOMAIN=mock.myshopify.com \
+SHOPIFY_STOREFRONT_PRIVATE_TOKEN=mock \
+SHOPIFY_STOREFRONT_ENDPOINT=http://localhost:4010/graphql \
+pnpm dev
+```
+
+The mock has six sample products, two collections, policies and an in-memory cart.
+`SHOPIFY_STOREFRONT_ENDPOINT` is refused unless it points at localhost.
+
+### Shopify admin setup
+
+1. Install the **Headless** sales channel and create a storefront; copy the private token.
+2. In the Headless channel, make every product available to it (Printify publishes to Online Store by default).
+3. Webhooks (JSON) → `https://andremcmade.com/api/shopify/webhook` for `products/*`, `collections/*`, `inventory_levels/update`. Edits then show on the site within seconds.
+4. Domains: connect `checkout.andremcmade.com` and make it Shopify's **primary** domain.
+   `andremcmade.com` itself stays on Vercel. If Shopify's primary domain is `andremcmade.com`,
+   checkout links point back at this site and 404.
+
+### How it works
+
+| Piece | File |
+|-------|------|
+| Storefront client (server-only, Zod-validated) | `apps/web/lib/shopify/` |
+| Catalog reads, cached with `'use cache'` + tag `products` | `lib/shopify/catalog.ts` |
+| Cart (httpOnly cookie `amm_cart`, never cached) | `lib/shopify/cart.ts`, `app/shop/actions.ts` |
+| Cache refresh on Shopify changes (HMAC-verified) | `app/api/shopify/webhook/route.ts` |
+| Pages | `app/shop/**` |
+
+---
+
 ## Lint
 
 ```bash

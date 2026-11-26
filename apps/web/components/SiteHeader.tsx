@@ -1,4 +1,6 @@
 import Link from "next/link";
+import { Suspense } from "react";
+import { CartButton } from "@/components/shop/CartButton";
 import { primaryNav, siteConfig } from "@/lib/site";
 
 export function SiteHeader() {
@@ -13,6 +15,7 @@ export function SiteHeader() {
           <span className="sr-only"> — home</span>
         </Link>
 
+        <div className="flex items-center gap-2">
         <nav aria-label="Primary" className="hidden md:block">
           <ul className="m-0 flex list-none items-center gap-1 p-0">
             {primaryNav.map((item) => {
@@ -82,6 +85,10 @@ export function SiteHeader() {
           </ul>
         </nav>
 
+        <Suspense fallback={null}>
+          <CartButton />
+        </Suspense>
+
         <details className="relative md:hidden">
           <summary className="cursor-pointer list-none rounded-sm border border-line bg-bg-elevated px-3 py-2 font-display text-sm font-semibold marker:content-none [&::-webkit-details-marker]:hidden">
             Menu
@@ -133,6 +140,7 @@ export function SiteHeader() {
             })}
           </ul>
         </details>
+        </div>
       </div>
     </header>
   );
