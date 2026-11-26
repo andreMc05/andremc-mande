@@ -1,0 +1,2811 @@
+From 5fc4cc57101619b2114d4a8e986ae5567b60e3d1 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 25 Nov 2026 17:37:23 -0600
+Subject: [PATCH] Add headless Shopify shop under /shop
+
+- lib/shopify: server-only Storefront API client with Zod-validated
+  responses; catalog reads cached via 'use cache' + tag "products"
+- Pages: /shop, collections, products (JSON-LD, recommendations),
+  search, policies; error boundary; empty state when env is unset
+- Cart via Server Actions with cart ID in an httpOnly cookie; native
+  <dialog> drawer; checkout URL allowlisted before rendering
+- Webhook route: HMAC-verified, invalidates the "products" tag
+- next.config: security headers (CSP, HSTS, frame-ancestors), Shopify
+  CDN images
+- Bump next 16.4.0 -> 16.4.6 and zod -> 4.6.7: fixes critical RCE
+  advisories (SVG image optimization, 'use cache') and others
+- Local Storefront mock (pnpm shop:mock) + HOWTO docs; drop unused
+  PRINTIFY_API_TOKEN from .env.example
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_011vghMwDwxWc29nBw5bFJfH
+---
+ .env.example                                  |  15 +-
+ HOWTO.md                                      |  54 +++++
+ README.md                                     |   2 +-
+ apps/web/app/api/shopify/webhook/route.ts     |  59 +++++
+ apps/web/app/shop/actions.ts                  |  50 ++++
+ .../app/shop/collections/[handle]/page.tsx    |  66 ++++++
+ apps/web/app/shop/error.tsx                   |  28 +++
+ apps/web/app/shop/layout.tsx                  |  27 +++
+ apps/web/app/shop/page.tsx                    |  32 ++-
+ apps/web/app/shop/policies/[policy]/page.tsx  |  53 +++++
+ apps/web/app/shop/products/[handle]/page.tsx  | 184 +++++++++++++++
+ apps/web/app/shop/search/page.tsx             |  48 ++++
+ apps/web/components/SiteFooter.tsx            |  10 +-
+ apps/web/components/SiteHeader.tsx            |   8 +
+ apps/web/components/shop/CartButton.tsx       |  20 ++
+ apps/web/components/shop/CartDrawer.tsx       | 196 ++++++++++++++++
+ apps/web/components/shop/ProductGrid.tsx      |  73 ++++++
+ apps/web/components/shop/ShopNav.tsx          |  59 +++++
+ apps/web/components/shop/ShopUnavailable.tsx  |  22 ++
+ apps/web/components/shop/VariantPicker.tsx    | 121 ++++++++++
+ apps/web/lib/shopify/cart.ts                  | 119 ++++++++++
+ apps/web/lib/shopify/catalog.ts               | 156 +++++++++++++
+ apps/web/lib/shopify/client.ts                |  65 ++++++
+ apps/web/lib/shopify/config.ts                |  67 ++++++
+ apps/web/lib/shopify/format.ts                |  41 ++++
+ apps/web/lib/shopify/queries.ts               | 213 ++++++++++++++++++
+ apps/web/lib/shopify/schemas.ts               | 115 ++++++++++
+ apps/web/next.config.ts                       |  49 ++++
+ apps/web/package.json                         |  11 +-
+ apps/web/scripts/shopify-mock.mjs             | 205 +++++++++++++++++
+ pnpm-lock.yaml                                | 126 ++++++-----
+ 31 files changed, 2221 insertions(+), 73 deletions(-)
+ create mode 100644 apps/web/app/api/shopify/webhook/route.ts
+ create mode 100644 apps/web/app/shop/actions.ts
+ create mode 100644 apps/web/app/shop/collections/[handle]/page.tsx
+ create mode 100644 apps/web/app/shop/error.tsx
+ create mode 100644 apps/web/app/shop/layout.tsx
+ create mode 100644 apps/web/app/shop/policies/[policy]/page.tsx
+ create mode 100644 apps/web/app/shop/products/[handle]/page.tsx
+ create mode 100644 apps/web/app/shop/search/page.tsx
+ create mode 100644 apps/web/components/shop/CartButton.tsx
+ create mode 100644 apps/web/components/shop/CartDrawer.tsx
+ create mode 100644 apps/web/components/shop/ProductGrid.tsx
+ create mode 100644 apps/web/components/shop/ShopNav.tsx
+ create mode 100644 apps/web/components/shop/ShopUnavailable.tsx
+ create mode 100644 apps/web/components/shop/VariantPicker.tsx
+ create mode 100644 apps/web/lib/shopify/cart.ts
+ create mode 100644 apps/web/lib/shopify/catalog.ts
+ create mode 100644 apps/web/lib/shopify/client.ts
+ create mode 100644 apps/web/lib/shopify/config.ts
+ create mode 100644 apps/web/lib/shopify/format.ts
+ create mode 100644 apps/web/lib/shopify/queries.ts
+ create mode 100644 apps/web/lib/shopify/schemas.ts
+ create mode 100644 apps/web/scripts/shopify-mock.mjs
+
+diff --git a/.env.example b/.env.example
+index 094d357..d1ac863 100644
+--- a/.env.example
++++ b/.env.example
+@@ -11,7 +11,14 @@ CONTACT_TO_EMAIL=andremc05@gmail.com
+ # For quick testing you can use: andremcmade <onboarding@resend.dev>
+ CONTACT_FROM_EMAIL=andremcmade <onboarding@resend.dev>
+ 
+-# Shopify / Printify (shop — content later)
+-# SHOPIFY_STORE_DOMAIN=
+-# SHOPIFY_STOREFRONT_TOKEN=
+-# PRINTIFY_API_TOKEN=
++# Shopify (headless shop) — server-only; never prefix these with NEXT_PUBLIC_
++# Headless channel → your storefront → Storefront API tokens (use the PRIVATE token)
++SHOPIFY_STORE_DOMAIN=your-store.myshopify.com
++SHOPIFY_STOREFRONT_PRIVATE_TOKEN=
++SHOPIFY_API_VERSION=2026-10
++# Custom checkout host (connect it in Shopify → Settings → Domains), e.g. checkout.andremcmade.com
++SHOPIFY_CHECKOUT_DOMAIN=
++# Signing secret from Shopify → Settings → Notifications → Webhooks
++SHOPIFY_WEBHOOK_SECRET=
++# Local testing only: run `pnpm shop:mock` and set this to http://localhost:4010/graphql
++# SHOPIFY_STOREFRONT_ENDPOINT=
+diff --git a/HOWTO.md b/HOWTO.md
+index 0dd0fde..c0391a9 100644
+--- a/HOWTO.md
++++ b/HOWTO.md
+@@ -103,6 +103,60 @@ After editing MDX/JSON, refresh the browser. If a page looks stale, restart `pnp
+ 
+ ---
+ 
++## Shop (headless Shopify + Printify)
++
++The shop lives under `/shop` and talks to Shopify's Storefront API from the server only.
++Without Shopify env vars it shows a "shop opens soon" page, so local dev works with no setup.
++
++### Env vars (`apps/web/.env.local` and Vercel)
++
++| Key | Where to find it |
++|-----|------------------|
++| `SHOPIFY_STORE_DOMAIN` | `your-store.myshopify.com` |
++| `SHOPIFY_STOREFRONT_PRIVATE_TOKEN` | Shopify admin → Headless channel → your storefront → **private** token |
++| `SHOPIFY_API_VERSION` | Defaults to `2026-10` |
++| `SHOPIFY_CHECKOUT_DOMAIN` | Your checkout subdomain, e.g. `checkout.andremcmade.com` |
++| `SHOPIFY_WEBHOOK_SECRET` | Settings → Notifications → Webhooks (signing secret) |
++
++Never prefix these with `NEXT_PUBLIC_`. No Shopify token is sent to the browser.
++
++### Run against a local mock (no Shopify account needed)
++
++```bash
++# terminal 1
++pnpm --filter @andremcmade/web shop:mock      # http://localhost:4010/graphql
++
++# terminal 2
++SHOPIFY_STORE_DOMAIN=mock.myshopify.com \
++SHOPIFY_STOREFRONT_PRIVATE_TOKEN=mock \
++SHOPIFY_STOREFRONT_ENDPOINT=http://localhost:4010/graphql \
++pnpm dev
++```
++
++The mock has six sample products, two collections, policies and an in-memory cart.
++`SHOPIFY_STOREFRONT_ENDPOINT` is refused unless it points at localhost.
++
++### Shopify admin setup
++
++1. Install the **Headless** sales channel and create a storefront; copy the private token.
++2. In the Headless channel, make every product available to it (Printify publishes to Online Store by default).
++3. Webhooks (JSON) → `https://andremcmade.com/api/shopify/webhook` for `products/*`, `collections/*`, `inventory_levels/update`. Edits then show on the site within seconds.
++4. Domains: connect `checkout.andremcmade.com` and make it Shopify's **primary** domain.
++   `andremcmade.com` itself stays on Vercel. If Shopify's primary domain is `andremcmade.com`,
++   checkout links point back at this site and 404.
++
++### How it works
++
++| Piece | File |
++|-------|------|
++| Storefront client (server-only, Zod-validated) | `apps/web/lib/shopify/` |
++| Catalog reads, cached with `'use cache'` + tag `products` | `lib/shopify/catalog.ts` |
++| Cart (httpOnly cookie `amm_cart`, never cached) | `lib/shopify/cart.ts`, `app/shop/actions.ts` |
++| Cache refresh on Shopify changes (HMAC-verified) | `app/api/shopify/webhook/route.ts` |
++| Pages | `app/shop/**` |
++
++---
++
+ ## Lint
+ 
+ ```bash
+diff --git a/README.md b/README.md
+index c99bb8a..a873720 100644
+--- a/README.md
++++ b/README.md
+@@ -8,7 +8,7 @@ Personal portfolio for **Andre McGruder** — projects, skills, dual blogs (dev
+ - **Workspace:** pnpm (no Turborepo yet)
+ - **Content:** hand-rolled MDX + Zod + `next-mdx-remote/rsc` (step 2)
+ - **APIs:** Vercel Route Handlers first; AWS CDK stacks later under `infra/cdk`
+-- **Shop:** headless Shopify + Printify (content later)
++- **Shop:** headless Shopify (Storefront API, server-only) + Printify fulfillment — see HOWTO.md → Shop
+ 
+ ## Commands
+ 
+diff --git a/apps/web/app/api/shopify/webhook/route.ts b/apps/web/app/api/shopify/webhook/route.ts
+new file mode 100644
+index 0000000..1b92fb4
+--- /dev/null
++++ b/apps/web/app/api/shopify/webhook/route.ts
+@@ -0,0 +1,59 @@
++import { createHmac, timingSafeEqual } from "node:crypto";
++import { revalidateTag } from "next/cache";
++import { PRODUCTS_TAG } from "@/lib/shopify/catalog";
++import { shopifyConfig } from "@/lib/shopify/config";
++
++/**
++ * Shopify webhook → cache refresh.
++ * Subscribe in Shopify admin (Settings → Notifications → Webhooks, JSON format)
++ * to the topics below, pointing at https://andremcmade.com/api/shopify/webhook.
++ * The signing secret shown there goes in SHOPIFY_WEBHOOK_SECRET.
++ */
++const TOPICS = new Set([
++  "products/create",
++  "products/update",
++  "products/delete",
++  "collections/create",
++  "collections/update",
++  "collections/delete",
++  "inventory_levels/update",
++  "shop/update",
++]);
++
++const MAX_BODY_BYTES = 1_000_000;
++
++function validSignature(body: string, header: string | null, secret: string) {
++  if (!header) return false;
++  const expected = createHmac("sha256", secret).update(body, "utf8").digest();
++  let received: Buffer;
++  try {
++    received = Buffer.from(header, "base64");
++  } catch {
++    return false;
++  }
++  return received.length === expected.length && timingSafeEqual(received, expected);
++}
++
++export async function POST(request: Request) {
++  const secret = shopifyConfig.webhookSecret;
++  if (!secret) return new Response("Webhook not configured", { status: 503 });
++
++  const length = Number(request.headers.get("content-length") ?? 0);
++  if (length > MAX_BODY_BYTES) return new Response("Payload too large", { status: 413 });
++
++  const body = await request.text();
++  if (body.length > MAX_BODY_BYTES) return new Response("Payload too large", { status: 413 });
++
++  if (!validSignature(body, request.headers.get("x-shopify-hmac-sha256"), secret)) {
++    return new Response("Invalid signature", { status: 401 });
++  }
++
++  const topic = request.headers.get("x-shopify-topic") ?? "";
++  if (!TOPICS.has(topic)) {
++    // Acknowledge so Shopify doesn't retry, but do nothing.
++    return Response.json({ ok: true, ignored: topic });
++  }
++
++  revalidateTag(PRODUCTS_TAG, "max");
++  return Response.json({ ok: true, revalidated: PRODUCTS_TAG });
++}
+diff --git a/apps/web/app/shop/actions.ts b/apps/web/app/shop/actions.ts
+new file mode 100644
+index 0000000..7e8304a
+--- /dev/null
++++ b/apps/web/app/shop/actions.ts
+@@ -0,0 +1,50 @@
++"use server";
++
++import { refresh } from "next/cache";
++import { z } from "zod";
++import { addLine, CartError, removeLine, updateLine } from "@/lib/shopify/cart";
++import { isShopifyConfigured } from "@/lib/shopify/config";
++
++export type CartActionState = { ok: boolean; message: string } | null;
++
++const variantId = z.string().regex(/^gid:\/\/shopify\/ProductVariant\/\d+$/);
++const lineId = z.string().regex(/^gid:\/\/shopify\/CartLine\/[A-Za-z0-9_?=&-]+$/);
++const quantity = z.coerce.number().int().min(0).max(20);
++
++function failure(error: unknown): CartActionState {
++  if (error instanceof CartError) return { ok: false, message: error.message };
++  console.error("[shop] cart action failed", error);
++  return { ok: false, message: "Something went wrong updating your cart. Please try again." };
++}
++
++export async function addToCart(_prev: CartActionState, formData: FormData): Promise<CartActionState> {
++  if (!isShopifyConfigured()) return { ok: false, message: "The shop isn't open yet." };
++  const parsed = z
++    .object({ merchandiseId: variantId, quantity: quantity.min(1) })
++    .safeParse({ merchandiseId: formData.get("merchandiseId"), quantity: formData.get("quantity") ?? 1 });
++  if (!parsed.success) return { ok: false, message: "Choose an available option first." };
++
++  try {
++    await addLine(parsed.data.merchandiseId, parsed.data.quantity);
++  } catch (error) {
++    return failure(error);
++  }
++  refresh();
++  return { ok: true, message: "Added to your cart." };
++}
++
++export async function updateCartLine(_prev: CartActionState, formData: FormData): Promise<CartActionState> {
++  const parsed = z
++    .object({ lineId, quantity })
++    .safeParse({ lineId: formData.get("lineId"), quantity: formData.get("quantity") });
++  if (!parsed.success) return { ok: false, message: "That quantity isn't valid." };
++
++  try {
++    if (parsed.data.quantity === 0) await removeLine(parsed.data.lineId);
++    else await updateLine(parsed.data.lineId, parsed.data.quantity);
++  } catch (error) {
++    return failure(error);
++  }
++  refresh();
++  return { ok: true, message: parsed.data.quantity === 0 ? "Item removed." : "Cart updated." };
++}
+diff --git a/apps/web/app/shop/collections/[handle]/page.tsx b/apps/web/app/shop/collections/[handle]/page.tsx
+new file mode 100644
+index 0000000..295aaa7
+--- /dev/null
++++ b/apps/web/app/shop/collections/[handle]/page.tsx
+@@ -0,0 +1,66 @@
++import type { Metadata } from "next";
++import { notFound } from "next/navigation";
++import { Suspense } from "react";
++import { ProductGrid, ProductGridSkeleton } from "@/components/shop/ProductGrid";
++import { ShopNav, ShopNavSkeleton } from "@/components/shop/ShopNav";
++import { ShopUnavailable } from "@/components/shop/ShopUnavailable";
++import { getCollection } from "@/lib/shopify/catalog";
++
++type Props = PageProps<"/shop/collections/[handle]">;
++
++export async function generateMetadata({ params }: Props): Promise<Metadata> {
++  const { handle } = await params;
++  const collection = await getCollection(handle);
++  if (!collection) return {};
++  return {
++    title: collection.seo.title ?? collection.title,
++    description: collection.seo.description ?? collection.description,
++    alternates: { canonical: `/shop/collections/${collection.handle}` },
++  };
++}
++
++// Params are awaited inside <Suspense> so unknown collections still get an
++// instant App Shell and are cached after their first visit (ISR with Cache Components).
++async function CollectionContent({ params }: Pick<Props, "params">) {
++  const { handle } = await params;
++  const collection = await getCollection(handle);
++  if (!collection) notFound();
++
++  return (
++    <>
++      <header className="max-w-2xl py-16 md:py-20">
++        <p className="m-0 font-mono text-xs font-medium uppercase tracking-[0.14em] text-lake">Collection</p>
++        <h1 className="mt-3 mb-0 text-balance text-4xl md:text-5xl">{collection.title}</h1>
++        {collection.description ? (
++          <p className="mt-4 mb-0 text-lg text-ink-muted">{collection.description}</p>
++        ) : null}
++      </header>
++      <div className="flex flex-col gap-10">
++        <Suspense fallback={<ShopNavSkeleton />}>
++          <ShopNav current={collection.handle} />
++        </Suspense>
++        {collection.products.nodes.length ? (
++          <ProductGrid products={collection.products.nodes} label={`${collection.title} products`} />
++        ) : (
++          <ShopUnavailable reason="empty" />
++        )}
++      </div>
++    </>
++  );
++}
++
++export default function CollectionPage({ params }: Props) {
++  return (
++    <div className="page-shell pb-20">
++      <Suspense
++        fallback={
++          <div className="py-16 md:py-20">
++            <ProductGridSkeleton />
++          </div>
++        }
++      >
++        <CollectionContent params={params} />
++      </Suspense>
++    </div>
++  );
++}
+diff --git a/apps/web/app/shop/error.tsx b/apps/web/app/shop/error.tsx
+new file mode 100644
+index 0000000..c99520e
+--- /dev/null
++++ b/apps/web/app/shop/error.tsx
+@@ -0,0 +1,28 @@
++"use client";
++
++import Link from "next/link";
++
++export default function ShopError({ reset }: { error: Error & { digest?: string }; reset: () => void }) {
++  return (
++    <div className="page-shell py-20">
++      <section role="alert" className="max-w-xl rounded-sm border border-line bg-bg-elevated p-6">
++        <h1 className="m-0 text-2xl">The shop is having trouble</h1>
++        <p className="mt-3 mb-0 text-ink-muted">
++          We couldn&apos;t load products right now. Your cart is safe; please try again in a moment.
++        </p>
++        <div className="mt-5 flex gap-4">
++          <button
++            type="button"
++            onClick={reset}
++            className="min-h-11 rounded-sm border border-ink bg-ink px-4 font-display text-sm font-semibold text-bg-elevated"
++          >
++            Try again
++          </button>
++          <Link href="/" className="inline-flex min-h-11 items-center font-display text-sm font-semibold text-lake">
++            Back home
++          </Link>
++        </div>
++      </section>
++    </div>
++  );
++}
+diff --git a/apps/web/app/shop/layout.tsx b/apps/web/app/shop/layout.tsx
+new file mode 100644
+index 0000000..a074d62
+--- /dev/null
++++ b/apps/web/app/shop/layout.tsx
+@@ -0,0 +1,27 @@
++import Link from "next/link";
++
++const policyLinks = [
++  { href: "/shop/policies/shipping-policy", label: "Shipping" },
++  { href: "/shop/policies/refund-policy", label: "Refunds" },
++  { href: "/shop/policies/privacy-policy", label: "Privacy" },
++  { href: "/shop/policies/terms-of-service", label: "Terms" },
++];
++
++export default function ShopLayout({ children }: LayoutProps<"/shop">) {
++  return (
++    <>
++      {children}
++      <nav aria-label="Shop policies" className="page-shell border-t border-line py-6">
++        <ul className="m-0 flex list-none flex-wrap gap-x-6 gap-y-2 p-0 font-display text-sm">
++          {policyLinks.map((l) => (
++            <li key={l.href}>
++              <Link href={l.href} className="text-ink-muted no-underline hover:text-lake">
++                {l.label}
++              </Link>
++            </li>
++          ))}
++        </ul>
++      </nav>
++    </>
++  );
++}
+diff --git a/apps/web/app/shop/page.tsx b/apps/web/app/shop/page.tsx
+index 4e8ade9..8f8ffdc 100644
+--- a/apps/web/app/shop/page.tsx
++++ b/apps/web/app/shop/page.tsx
+@@ -1,19 +1,45 @@
+ import type { Metadata } from "next";
++import { Suspense } from "react";
+ import { PageIntro } from "@/components/PageIntro";
++import { ProductGrid, ProductGridSkeleton } from "@/components/shop/ProductGrid";
++import { ShopNav, ShopNavSkeleton } from "@/components/shop/ShopNav";
++import { ShopUnavailable } from "@/components/shop/ShopUnavailable";
++import { getProducts } from "@/lib/shopify/catalog";
++import { isShopifyConfigured } from "@/lib/shopify/config";
+ 
+ export const metadata: Metadata = {
+   title: "Shop",
+-  description: "Non-music merch via headless Shopify and Printify.",
++  description: "Non-music merch from andremcmade, printed to order and shipped from the US.",
++  alternates: { canonical: "/shop" },
+ };
+ 
++async function AllProducts() {
++  const products = await getProducts(48);
++  if (products.length === 0) return <ShopUnavailable reason="empty" />;
++  return <ProductGrid products={products} label="All products" />;
++}
++
+ export default function ShopPage() {
++  const open = isShopifyConfigured();
+   return (
+-    <div className="page-shell">
++    <div className="page-shell pb-20">
+       <PageIntro
+         eyebrow="Merch"
+         title="Shop"
+-        description="Storefront content comes later — non-music merch only. Music sales live on the separate music site."
++        description="Non-music merch, printed to order and shipped from the US. Music and music merch live on the separate music site."
+       />
++      {open ? (
++        <div className="flex flex-col gap-10">
++          <Suspense fallback={<ShopNavSkeleton />}>
++            <ShopNav current="all" />
++          </Suspense>
++          <Suspense fallback={<ProductGridSkeleton />}>
++            <AllProducts />
++          </Suspense>
++        </div>
++      ) : (
++        <ShopUnavailable />
++      )}
+     </div>
+   );
+ }
+diff --git a/apps/web/app/shop/policies/[policy]/page.tsx b/apps/web/app/shop/policies/[policy]/page.tsx
+new file mode 100644
+index 0000000..4c0d152
+--- /dev/null
++++ b/apps/web/app/shop/policies/[policy]/page.tsx
+@@ -0,0 +1,53 @@
++import type { Metadata } from "next";
++import { notFound } from "next/navigation";
++import { getPolicies, POLICY_HANDLES, type PolicyHandle } from "@/lib/shopify/catalog";
++import { htmlToParagraphs } from "@/lib/shopify/format";
++
++type Props = PageProps<"/shop/policies/[policy]">;
++
++const TITLES: Record<PolicyHandle, string> = {
++  "shipping-policy": "Shipping policy",
++  "refund-policy": "Refund policy",
++  "privacy-policy": "Privacy policy",
++  "terms-of-service": "Terms of service",
++};
++
++function isPolicy(value: string): value is PolicyHandle {
++  return (POLICY_HANDLES as readonly string[]).includes(value);
++}
++
++export function generateStaticParams() {
++  return POLICY_HANDLES.map((policy) => ({ policy }));
++}
++
++export async function generateMetadata({ params }: Props): Promise<Metadata> {
++  const { policy } = await params;
++  if (!isPolicy(policy)) return {};
++  return { title: TITLES[policy], alternates: { canonical: `/shop/policies/${policy}` } };
++}
++
++export default async function PolicyPage({ params }: Props) {
++  const { policy } = await params;
++  if (!isPolicy(policy)) notFound();
++  const policies = await getPolicies();
++  const doc = policies[policy];
++
++  return (
++    <article className="page-shell max-w-3xl pb-20">
++      <header className="py-16 md:py-20">
++        <p className="m-0 font-mono text-xs font-medium uppercase tracking-[0.14em] text-lake">Shop policies</p>
++        <h1 className="mt-3 mb-0 text-balance text-4xl md:text-5xl">{doc?.title ?? TITLES[policy]}</h1>
++      </header>
++      {doc ? (
++        // Policy HTML is reduced to text: nothing from Shopify is rendered as markup.
++        htmlToParagraphs(doc.body).map((p, i) => (
++          <p key={i} className="mt-0 mb-4 max-w-prose">
++            {p}
++          </p>
++        ))
++      ) : (
++        <p className="m-0 text-ink-muted">This policy will be published before the shop opens.</p>
++      )}
++    </article>
++  );
++}
+diff --git a/apps/web/app/shop/products/[handle]/page.tsx b/apps/web/app/shop/products/[handle]/page.tsx
+new file mode 100644
+index 0000000..2ae24ee
+--- /dev/null
++++ b/apps/web/app/shop/products/[handle]/page.tsx
+@@ -0,0 +1,184 @@
++import type { Metadata } from "next";
++import Image from "next/image";
++import Link from "next/link";
++import { notFound } from "next/navigation";
++import { Suspense } from "react";
++import { ProductGrid } from "@/components/shop/ProductGrid";
++import { VariantPicker } from "@/components/shop/VariantPicker";
++import { getProduct, getRecommendations } from "@/lib/shopify/catalog";
++import { paragraphs } from "@/lib/shopify/format";
++import type { Product } from "@/lib/shopify/schemas";
++import { siteConfig } from "@/lib/site";
++
++type Props = PageProps<"/shop/products/[handle]">;
++
++export async function generateMetadata({ params }: Props): Promise<Metadata> {
++  const { handle } = await params;
++  const product = await getProduct(handle);
++  if (!product) return {};
++  const description = product.seo.description ?? product.description.slice(0, 160);
++  return {
++    title: product.seo.title ?? product.title,
++    description,
++    alternates: { canonical: `/shop/products/${product.handle}` },
++    openGraph: {
++      title: product.title,
++      description,
++      images: product.featuredImage
++        ? [{ url: product.featuredImage.url, alt: product.featuredImage.altText ?? product.title }]
++        : undefined,
++    },
++  };
++}
++
++/** schema.org Product data. Serialized with < escaped so it can't close the script tag. */
++function ProductJsonLd({ product }: { product: Product }) {
++  const url = `${siteConfig.url}/shop/products/${product.handle}`;
++  const data = {
++    "@context": "https://schema.org",
++    "@type": "Product",
++    name: product.title,
++    description: product.description,
++    image: product.images.nodes.map((i) => i.url),
++    brand: { "@type": "Brand", name: siteConfig.brand },
++    url,
++    offers: product.variants.nodes.map((v) => ({
++      "@type": "Offer",
++      sku: v.id.split("/").pop(),
++      name: v.title,
++      price: v.price.amount,
++      priceCurrency: v.price.currencyCode,
++      availability: v.availableForSale ? "https://schema.org/InStock" : "https://schema.org/OutOfStock",
++      url,
++    })),
++  };
++  return (
++    <script
++      type="application/ld+json"
++      dangerouslySetInnerHTML={{ __html: JSON.stringify(data).replace(/</g, "\\u003c") }}
++    />
++  );
++}
++
++async function Recommendations({ productId }: { productId: string }) {
++  const items = await getRecommendations(productId);
++  if (!items.length) return null;
++  return (
++    <section aria-labelledby="pairs-well" className="mt-20">
++      <h2 id="pairs-well" className="mt-0 mb-6 text-2xl">
++        Pairs well with
++      </h2>
++      <ProductGrid products={items} label="Recommended products" />
++    </section>
++  );
++}
++
++async function ProductContent({ params }: Pick<Props, "params">) {
++  const { handle } = await params;
++  const product = await getProduct(handle);
++  if (!product) notFound();
++
++  const [main, ...rest] = product.images.nodes.length
++    ? product.images.nodes
++    : product.featuredImage
++      ? [product.featuredImage]
++      : [];
++
++  return (
++    <article>
++      <ProductJsonLd product={product} />
++      <nav aria-label="Breadcrumb" className="py-6 font-display text-sm">
++        <ol className="m-0 flex list-none gap-2 p-0 text-ink-muted">
++          <li>
++            <Link href="/shop" className="no-underline hover:text-lake">
++              Shop
++            </Link>
++          </li>
++          <li aria-hidden="true">/</li>
++          <li aria-current="page" className="text-ink">
++            {product.title}
++          </li>
++        </ol>
++      </nav>
++
++      <div className="grid gap-10 lg:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)] lg:gap-16">
++        <div className="flex flex-col gap-4">
++          {main ? (
++            <div className="relative aspect-square overflow-hidden rounded-sm border border-line bg-bg-elevated">
++              <Image
++                src={main.url}
++                alt={main.altText ?? product.title}
++                fill
++                preload
++                sizes="(min-width: 1024px) 38rem, 92vw"
++                className="object-cover"
++              />
++            </div>
++          ) : null}
++          {rest.length ? (
++            <ul aria-label="More photos" className="m-0 grid list-none grid-cols-3 gap-4 p-0">
++              {rest.map((img) => (
++                <li key={img.url} className="relative aspect-square overflow-hidden rounded-sm border border-line">
++                  <Image src={img.url} alt={img.altText ?? ""} fill sizes="12rem" className="object-cover" />
++                </li>
++              ))}
++            </ul>
++          ) : null}
++        </div>
++
++        <div className="flex flex-col gap-6">
++          <header>
++            {product.productType ? (
++              <p className="m-0 font-mono text-xs font-medium uppercase tracking-[0.14em] text-lake">
++                {product.productType}
++              </p>
++            ) : null}
++            <h1 className="mt-3 mb-0 text-balance text-4xl">{product.title}</h1>
++          </header>
++
++          <VariantPicker options={product.options} variants={product.variants.nodes} />
++
++          <div className="border-t border-line pt-6">
++            <h2 className="mt-0 mb-3 text-lg">Details</h2>
++            {paragraphs(product.description).map((p, i) => (
++              <p key={i} className="mt-0 mb-3 text-ink-muted">
++                {p}
++              </p>
++            ))}
++            <p className="mt-4 mb-0 text-sm text-ink-muted">
++              Printed to order. Most orders ship in 2–7 business days.{" "}
++              <Link href="/shop/policies/shipping-policy" className="text-lake">
++                Shipping
++              </Link>{" "}
++              ·{" "}
++              <Link href="/shop/policies/refund-policy" className="text-lake">
++                Returns
++              </Link>
++            </p>
++          </div>
++        </div>
++      </div>
++
++      <Suspense fallback={null}>
++        <Recommendations productId={product.id} />
++      </Suspense>
++    </article>
++  );
++}
++
++export default function ProductPage({ params }: Props) {
++  return (
++    <div className="page-shell pb-20">
++      <Suspense
++        fallback={
++          <div aria-hidden="true" className="grid gap-10 py-16 lg:grid-cols-2">
++            <div className="aspect-square animate-pulse rounded-sm bg-line/60 motion-reduce:animate-none" />
++            <div className="h-64 rounded-sm bg-line/40" />
++          </div>
++        }
++      >
++        <ProductContent params={params} />
++      </Suspense>
++    </div>
++  );
++}
+diff --git a/apps/web/app/shop/search/page.tsx b/apps/web/app/shop/search/page.tsx
+new file mode 100644
+index 0000000..2a725ac
+--- /dev/null
++++ b/apps/web/app/shop/search/page.tsx
+@@ -0,0 +1,48 @@
++import type { Metadata } from "next";
++import { Suspense } from "react";
++import { ProductGrid, ProductGridSkeleton } from "@/components/shop/ProductGrid";
++import { ShopNav, ShopNavSkeleton } from "@/components/shop/ShopNav";
++import { searchProducts } from "@/lib/shopify/catalog";
++
++export const metadata: Metadata = {
++  title: "Search the shop",
++  robots: { index: false, follow: true },
++};
++
++type Props = PageProps<"/shop/search">;
++
++async function Results({ searchParams }: Pick<Props, "searchParams">) {
++  const raw = (await searchParams).q;
++  const q = (Array.isArray(raw) ? raw[0] : raw)?.trim().slice(0, 100) ?? "";
++  const products = q ? await searchProducts(q) : [];
++
++  return (
++    <>
++      <header className="max-w-2xl py-16 md:py-20">
++        <p className="m-0 font-mono text-xs font-medium uppercase tracking-[0.14em] text-lake">Search</p>
++        <h1 className="mt-3 mb-0 text-balance text-4xl md:text-5xl">
++          {q ? <>Results for “{q}”</> : "Search the shop"}
++        </h1>
++      </header>
++      <div className="flex flex-col gap-10">
++        <Suspense fallback={<ShopNavSkeleton />}>
++          <ShopNav query={q} />
++        </Suspense>
++        <p role="status" className="m-0 text-ink-muted">
++          {q ? `${products.length} ${products.length === 1 ? "product" : "products"} found.` : "Type a search above."}
++        </p>
++        {products.length ? <ProductGrid products={products} label="Search results" /> : null}
++      </div>
++    </>
++  );
++}
++
++export default function SearchPage({ searchParams }: Props) {
++  return (
++    <div className="page-shell pb-20">
++      <Suspense fallback={<div className="py-16"><ProductGridSkeleton count={3} /></div>}>
++        <Results searchParams={searchParams} />
++      </Suspense>
++    </div>
++  );
++}
+diff --git a/apps/web/components/SiteFooter.tsx b/apps/web/components/SiteFooter.tsx
+index e3eec7c..8cbc5a8 100644
+--- a/apps/web/components/SiteFooter.tsx
++++ b/apps/web/components/SiteFooter.tsx
+@@ -60,8 +60,14 @@ export function SiteFooter() {
+       </div>
+       <div className="page-shell border-t border-line/50 py-4 text-xs text-ink-muted">
+         <p className="m-0">
+-          © 2026 {siteConfig.name}. Shop privacy/legal pages arrive with
+-          commerce.
++          © 2026 {siteConfig.name}.{" "}
++          <Link href="/shop/policies/privacy-policy" className="hover:text-lake">
++            Privacy
++          </Link>{" "}
++          ·{" "}
++          <Link href="/shop/policies/terms-of-service" className="hover:text-lake">
++            Terms
++          </Link>
+         </p>
+       </div>
+     </footer>
+diff --git a/apps/web/components/SiteHeader.tsx b/apps/web/components/SiteHeader.tsx
+index 505308a..571f030 100644
+--- a/apps/web/components/SiteHeader.tsx
++++ b/apps/web/components/SiteHeader.tsx
+@@ -1,4 +1,6 @@
+ import Link from "next/link";
++import { Suspense } from "react";
++import { CartButton } from "@/components/shop/CartButton";
+ import { primaryNav, siteConfig } from "@/lib/site";
+ 
+ export function SiteHeader() {
+@@ -13,6 +15,7 @@ export function SiteHeader() {
+           <span className="sr-only"> — home</span>
+         </Link>
+ 
++        <div className="flex items-center gap-2">
+         <nav aria-label="Primary" className="hidden md:block">
+           <ul className="m-0 flex list-none items-center gap-1 p-0">
+             {primaryNav.map((item) => {
+@@ -82,6 +85,10 @@ export function SiteHeader() {
+           </ul>
+         </nav>
+ 
++        <Suspense fallback={null}>
++          <CartButton />
++        </Suspense>
++
+         <details className="relative md:hidden">
+           <summary className="cursor-pointer list-none rounded-sm border border-line bg-bg-elevated px-3 py-2 font-display text-sm font-semibold marker:content-none [&::-webkit-details-marker]:hidden">
+             Menu
+@@ -133,6 +140,7 @@ export function SiteHeader() {
+             })}
+           </ul>
+         </details>
++        </div>
+       </div>
+     </header>
+   );
+diff --git a/apps/web/components/shop/CartButton.tsx b/apps/web/components/shop/CartButton.tsx
+new file mode 100644
+index 0000000..3eb9ce6
+--- /dev/null
++++ b/apps/web/components/shop/CartButton.tsx
+@@ -0,0 +1,20 @@
++import { unstable_rethrow } from "next/navigation";
++import { getCart } from "@/lib/shopify/cart";
++import { isShopifyConfigured, safeCheckoutUrl } from "@/lib/shopify/config";
++import { CartDrawer } from "./CartDrawer";
++
++/** Reads the cart cookie, so it must render inside <Suspense>. */
++export async function CartButton() {
++  if (!isShopifyConfigured()) return null;
++  let cart = null;
++  try {
++    cart = await getCart();
++  } catch (error) {
++    // Let Next.js handle its own control-flow signals (prerender bail-out, redirects).
++    unstable_rethrow(error);
++    // A Shopify outage shouldn't break every page's header.
++    console.error("[shop] could not load cart", error);
++  }
++  const checkoutUrl = cart ? safeCheckoutUrl(cart.checkoutUrl) : null;
++  return <CartDrawer cart={cart} checkoutUrl={checkoutUrl} />;
++}
+diff --git a/apps/web/components/shop/CartDrawer.tsx b/apps/web/components/shop/CartDrawer.tsx
+new file mode 100644
+index 0000000..5c9c446
+--- /dev/null
++++ b/apps/web/components/shop/CartDrawer.tsx
+@@ -0,0 +1,196 @@
++"use client";
++
++import Image from "next/image";
++import Link from "next/link";
++import { useActionState, useEffect, useRef } from "react";
++import { updateCartLine, type CartActionState } from "@/app/shop/actions";
++import { formatMoney } from "@/lib/shopify/format";
++import type { Cart, CartLine } from "@/lib/shopify/schemas";
++
++type Props = {
++  cart: Cart | null;
++  /** Pre-validated checkout URL (null hides the button). */
++  checkoutUrl: string | null;
++};
++
++/**
++ * Cart in a native <dialog>: showModal() gives focus containment, Esc to close
++ * and returns focus to the opener, with no focus-trap library.
++ */
++export function CartDrawer({ cart, checkoutUrl }: Props) {
++  const dialogRef = useRef<HTMLDialogElement>(null);
++  const count = cart?.totalQuantity ?? 0;
++  const lines = cart?.lines.nodes ?? [];
++
++  return (
++    <>
++      <button
++        type="button"
++        onClick={() => dialogRef.current?.showModal()}
++        className="inline-flex min-h-11 items-center gap-2 rounded-sm border border-line bg-bg-elevated px-3 font-display text-sm font-semibold hover:border-lake"
++        aria-haspopup="dialog"
++        aria-label={`Cart, ${count} ${count === 1 ? "item" : "items"}`}
++      >
++        Cart
++        <span className="rounded-sm bg-ink px-1.5 font-mono text-xs text-bg-elevated" aria-hidden="true">
++          {count}
++        </span>
++      </button>
++
++      <dialog
++        ref={dialogRef}
++        aria-labelledby="cart-title"
++        onClick={(e) => {
++          if (e.target === dialogRef.current) dialogRef.current.close();
++        }}
++        className="fixed inset-y-0 right-0 left-auto m-0 h-dvh max-h-dvh w-full max-w-md border-0 border-l border-line bg-bg-elevated p-0 text-ink backdrop:bg-ink/40"
++      >
++        <div className="flex h-full flex-col">
++          <header className="flex items-center justify-between border-b border-line px-6 py-4">
++            <h2 id="cart-title" className="m-0 text-xl">
++              Your cart
++            </h2>
++            <form method="dialog">
++              <button
++                type="submit"
++                className="min-h-11 rounded-sm border border-line px-3 font-display text-sm font-semibold hover:border-lake"
++              >
++                Close<span className="sr-only"> cart</span>
++              </button>
++            </form>
++          </header>
++
++          {lines.length === 0 ? (
++            <div className="flex-1 px-6 py-8">
++              <p className="m-0 text-ink-muted">Your cart is empty.</p>
++              <p className="mt-4 mb-0">
++                <Link href="/shop" className="font-display text-sm font-semibold text-lake" onClick={() => dialogRef.current?.close()}>
++                  Browse the shop
++                </Link>
++              </p>
++            </div>
++          ) : (
++            <ul aria-label="Cart items" className="m-0 flex-1 list-none overflow-y-auto px-6 py-2">
++              {lines.map((line) => (
++                <CartLineRow key={line.id} line={line} onNavigate={() => dialogRef.current?.close()} />
++              ))}
++            </ul>
++          )}
++
++          {cart && lines.length > 0 ? (
++            <footer className="border-t border-line px-6 py-5">
++              <p className="m-0 flex justify-between font-display font-semibold">
++                <span>Subtotal</span>
++                <span className="font-mono">{formatMoney(cart.cost.subtotalAmount)}</span>
++              </p>
++              <p className="mt-1 mb-4 text-sm text-ink-muted">Shipping and tax are calculated at checkout.</p>
++              {checkoutUrl ? (
++                <a
++                  href={checkoutUrl}
++                  className="flex min-h-12 items-center justify-center rounded-sm bg-accent px-6 font-display font-semibold text-white no-underline hover:bg-accent-hover"
++                >
++                  Check out
++                </a>
++              ) : (
++                <p className="m-0 text-sm text-accent-hover">Checkout is temporarily unavailable.</p>
++              )}
++            </footer>
++          ) : null}
++        </div>
++      </dialog>
++    </>
++  );
++}
++
++function CartLineRow({ line, onNavigate }: { line: CartLine; onNavigate: () => void }) {
++  const [state, formAction, pending] = useActionState<CartActionState, FormData>(updateCartLine, null);
++  const statusRef = useRef<HTMLParagraphElement>(null);
++  const image = line.merchandise.image ?? line.merchandise.product.featuredImage;
++  const options = line.merchandise.selectedOptions
++    .filter((o) => o.value !== "Default Title")
++    .map((o) => o.value)
++    .join(" / ");
++
++  useEffect(() => {
++    if (state && !state.ok) statusRef.current?.focus();
++  }, [state]);
++
++  return (
++    <li className="flex gap-4 border-b border-line py-4 last:border-b-0">
++      <div className="relative size-20 shrink-0 overflow-hidden rounded-sm border border-line">
++        {image ? (
++          <Image src={image.url} alt="" fill sizes="80px" className="object-cover" />
++        ) : null}
++      </div>
++      <div className="flex min-w-0 flex-1 flex-col gap-1">
++        <Link
++          href={`/shop/products/${line.merchandise.product.handle}`}
++          onClick={onNavigate}
++          className="font-display text-sm font-semibold no-underline hover:text-lake"
++        >
++          {line.merchandise.product.title}
++        </Link>
++        {options ? <p className="m-0 text-sm text-ink-muted">{options}</p> : null}
++        <div className="mt-1 flex items-center justify-between gap-2">
++          <div className="flex items-center gap-1" role="group" aria-label={`Quantity for ${line.merchandise.product.title}`}>
++            <QtyButton action={formAction} lineId={line.id} quantity={line.quantity - 1} pending={pending} label={line.quantity === 1 ? "Remove" : "Decrease quantity"}>
++              −
++            </QtyButton>
++            <span className="min-w-8 text-center font-mono text-sm" aria-live="polite">
++              {line.quantity}
++            </span>
++            <QtyButton action={formAction} lineId={line.id} quantity={line.quantity + 1} pending={pending} label="Increase quantity" disabled={line.quantity >= 20}>
++              +
++            </QtyButton>
++          </div>
++          <span className="font-mono text-sm">{formatMoney(line.cost.totalAmount)}</span>
++        </div>
++        <form action={formAction}>
++          <input type="hidden" name="lineId" value={line.id} />
++          <input type="hidden" name="quantity" value="0" />
++          <button type="submit" disabled={pending} className="mt-1 min-h-11 p-0 text-left font-display text-xs font-semibold text-ink-muted underline hover:text-accent-hover">
++            Remove<span className="sr-only"> {line.merchandise.product.title}</span>
++          </button>
++        </form>
++        {state && !state.ok ? (
++          <p ref={statusRef} tabIndex={-1} role="alert" className="m-0 text-sm text-accent-hover">
++            {state.message}
++          </p>
++        ) : null}
++      </div>
++    </li>
++  );
++}
++
++function QtyButton({
++  action,
++  lineId,
++  quantity,
++  pending,
++  label,
++  disabled,
++  children,
++}: {
++  action: (formData: FormData) => void;
++  lineId: string;
++  quantity: number;
++  pending: boolean;
++  label: string;
++  disabled?: boolean;
++  children: React.ReactNode;
++}) {
++  return (
++    <form action={action}>
++      <input type="hidden" name="lineId" value={lineId} />
++      <input type="hidden" name="quantity" value={quantity} />
++      <button
++        type="submit"
++        disabled={pending || disabled}
++        aria-label={label}
++        className="inline-flex size-11 items-center justify-center rounded-sm border border-line font-mono hover:border-lake disabled:opacity-50"
++      >
++        {children}
++      </button>
++    </form>
++  );
++}
+diff --git a/apps/web/components/shop/ProductGrid.tsx b/apps/web/components/shop/ProductGrid.tsx
+new file mode 100644
+index 0000000..7222e1e
+--- /dev/null
++++ b/apps/web/components/shop/ProductGrid.tsx
+@@ -0,0 +1,73 @@
++import Image from "next/image";
++import Link from "next/link";
++import { formatPriceRange } from "@/lib/shopify/format";
++import type { ProductCard as ProductCardData } from "@/lib/shopify/schemas";
++
++export function ProductCard({ product }: { product: ProductCardData }) {
++  const { minVariantPrice, maxVariantPrice } = product.priceRange;
++  return (
++    <li className="group">
++      <Link
++        href={`/shop/products/${product.handle}`}
++        className="block rounded-sm no-underline"
++      >
++        <div className="relative aspect-square overflow-hidden rounded-sm border border-line bg-bg-elevated">
++          {product.featuredImage ? (
++            <Image
++              src={product.featuredImage.url}
++              alt={product.featuredImage.altText ?? product.title}
++              fill
++              sizes="(min-width: 1024px) 22rem, (min-width: 640px) 45vw, 90vw"
++              className="object-cover transition-transform duration-[var(--duration)] ease-[var(--ease-out)] group-hover:scale-[1.03] motion-reduce:transition-none motion-reduce:group-hover:scale-100"
++            />
++          ) : null}
++          {!product.availableForSale ? (
++            <span className="absolute left-3 top-3 rounded-sm bg-ink px-2 py-1 font-mono text-xs text-bg-elevated">
++              Sold out
++            </span>
++          ) : null}
++        </div>
++        <h3 className="mt-3 mb-0 text-base text-ink group-hover:text-lake">{product.title}</h3>
++        <p className="m-0 mt-1 font-mono text-sm text-ink-muted">
++          {formatPriceRange(minVariantPrice, maxVariantPrice)}
++        </p>
++      </Link>
++    </li>
++  );
++}
++
++export function ProductGrid({
++  products,
++  label,
++}: {
++  products: ProductCardData[];
++  label: string;
++}) {
++  return (
++    <ul
++      aria-label={label}
++      className="m-0 grid list-none grid-cols-1 gap-x-6 gap-y-10 p-0 sm:grid-cols-2 lg:grid-cols-3"
++    >
++      {products.map((product) => (
++        <ProductCard key={product.id} product={product} />
++      ))}
++    </ul>
++  );
++}
++
++export function ProductGridSkeleton({ count = 6 }: { count?: number }) {
++  return (
++    <ul
++      aria-hidden="true"
++      className="m-0 grid list-none grid-cols-1 gap-x-6 gap-y-10 p-0 sm:grid-cols-2 lg:grid-cols-3"
++    >
++      {Array.from({ length: count }, (_, i) => (
++        <li key={i}>
++          <div className="aspect-square animate-pulse rounded-sm bg-line/60 motion-reduce:animate-none" />
++          <div className="mt-3 h-4 w-2/3 rounded-sm bg-line/60" />
++          <div className="mt-2 h-3 w-1/4 rounded-sm bg-line/60" />
++        </li>
++      ))}
++    </ul>
++  );
++}
+diff --git a/apps/web/components/shop/ShopNav.tsx b/apps/web/components/shop/ShopNav.tsx
+new file mode 100644
+index 0000000..9bb11f8
+--- /dev/null
++++ b/apps/web/components/shop/ShopNav.tsx
+@@ -0,0 +1,59 @@
++import Link from "next/link";
++import { getCollections } from "@/lib/shopify/catalog";
++
++/** Collection links + product search. Search is a plain GET form: works without JS. */
++export async function ShopNav({ current, query }: { current?: string; query?: string }) {
++  const collections = await getCollections();
++  return (
++    <div className="flex flex-col gap-4 border-y border-line py-4 md:flex-row md:items-center md:justify-between">
++      <nav aria-label="Shop collections">
++        <ul className="m-0 flex list-none flex-wrap gap-2 p-0">
++          <li>
++            <Link
++              href="/shop"
++              aria-current={current === "all" ? "page" : undefined}
++              className="inline-flex min-h-11 items-center rounded-sm border border-line px-3 font-display text-sm font-semibold no-underline hover:border-lake aria-[current=page]:border-ink aria-[current=page]:bg-ink aria-[current=page]:text-bg-elevated"
++            >
++              All
++            </Link>
++          </li>
++          {collections.map((c) => (
++            <li key={c.handle}>
++              <Link
++                href={`/shop/collections/${c.handle}`}
++                aria-current={current === c.handle ? "page" : undefined}
++                className="inline-flex min-h-11 items-center rounded-sm border border-line px-3 font-display text-sm font-semibold no-underline hover:border-lake aria-[current=page]:border-ink aria-[current=page]:bg-ink aria-[current=page]:text-bg-elevated"
++              >
++                {c.title}
++              </Link>
++            </li>
++          ))}
++        </ul>
++      </nav>
++      <form role="search" action="/shop/search" className="flex gap-2">
++        <label htmlFor="shop-search" className="sr-only">
++          Search products
++        </label>
++        <input
++          id="shop-search"
++          name="q"
++          type="search"
++          defaultValue={query}
++          maxLength={100}
++          placeholder="Search products"
++          className="min-h-11 w-full rounded-sm border border-line bg-bg-elevated px-3 text-base md:w-56"
++        />
++        <button
++          type="submit"
++          className="min-h-11 rounded-sm border border-ink bg-ink px-4 font-display text-sm font-semibold text-bg-elevated hover:bg-lake hover:border-lake"
++        >
++          Search
++        </button>
++      </form>
++    </div>
++  );
++}
++
++export function ShopNavSkeleton() {
++  return <div aria-hidden="true" className="h-[4.75rem] border-y border-line" />;
++}
+diff --git a/apps/web/components/shop/ShopUnavailable.tsx b/apps/web/components/shop/ShopUnavailable.tsx
+new file mode 100644
+index 0000000..f01933e
+--- /dev/null
++++ b/apps/web/components/shop/ShopUnavailable.tsx
+@@ -0,0 +1,22 @@
++import Link from "next/link";
++
++/** Shown when Shopify env vars aren't set (local dev, preview) or nothing is published yet. */
++export function ShopUnavailable({ reason = "closed" }: { reason?: "closed" | "empty" }) {
++  return (
++    <section className="max-w-xl rounded-sm border border-line bg-bg-elevated p-6">
++      <h2 className="m-0 text-2xl">
++        {reason === "closed" ? "The shop opens soon" : "New merch is on the way"}
++      </h2>
++      <p className="mt-3 mb-0 text-ink-muted">
++        {reason === "closed"
++          ? "Non-music merch made to order. Music and music merch live on the separate music site."
++          : "Nothing is listed right now. Check back shortly."}
++      </p>
++      <p className="mt-4 mb-0">
++        <Link href="/contact" className="font-display text-sm font-semibold text-lake">
++          Get in touch
++        </Link>
++      </p>
++    </section>
++  );
++}
+diff --git a/apps/web/components/shop/VariantPicker.tsx b/apps/web/components/shop/VariantPicker.tsx
+new file mode 100644
+index 0000000..6dd3fdf
+--- /dev/null
++++ b/apps/web/components/shop/VariantPicker.tsx
+@@ -0,0 +1,121 @@
++"use client";
++
++import { useActionState, useId, useMemo, useState } from "react";
++import { addToCart, type CartActionState } from "@/app/shop/actions";
++import { formatMoney } from "@/lib/shopify/format";
++import type { Product, ProductVariant } from "@/lib/shopify/schemas";
++
++type Props = {
++  options: Product["options"];
++  variants: ProductVariant[];
++};
++
++function findVariant(variants: ProductVariant[], selection: Record<string, string>) {
++  return variants.find((v) => v.selectedOptions.every((o) => selection[o.name] === o.value));
++}
++
++export function VariantPicker({ options, variants }: Props) {
++  const initial = variants.find((v) => v.availableForSale) ?? variants[0];
++  const [selection, setSelection] = useState<Record<string, string>>(() =>
++    Object.fromEntries((initial?.selectedOptions ?? []).map((o) => [o.name, o.value])),
++  );
++  const [state, formAction, pending] = useActionState<CartActionState, FormData>(addToCart, null);
++  const qtyId = useId();
++
++  const variant = useMemo(() => findVariant(variants, selection), [variants, selection]);
++  const isSingleDefault = variants.length === 1 && variants[0]?.title === "Default Title";
++  const available = Boolean(variant?.availableForSale);
++
++  /** Would choosing this value (with the other current choices) give a buyable variant? */
++  const valueAvailable = (name: string, value: string) =>
++    Boolean(findVariant(variants, { ...selection, [name]: value })?.availableForSale);
++
++  return (
++    <div className="flex flex-col gap-6">
++      {variant ? (
++        <p className="m-0 flex items-baseline gap-3 font-mono text-xl">
++          <span>{formatMoney(variant.price)}</span>
++          {variant.compareAtPrice &&
++          Number(variant.compareAtPrice.amount) > Number(variant.price.amount) ? (
++            <s className="text-base text-ink-muted">
++              <span className="sr-only">Was </span>
++              {formatMoney(variant.compareAtPrice)}
++            </s>
++          ) : null}
++        </p>
++      ) : null}
++
++      {!isSingleDefault
++        ? options.map((option) => (
++            <fieldset key={option.name} className="m-0 border-0 p-0">
++              <legend className="mb-2 p-0 font-display text-sm font-semibold">
++                {option.name}
++                <span className="font-normal text-ink-muted">: {selection[option.name]}</span>
++              </legend>
++              <div className="flex flex-wrap gap-2">
++                {option.optionValues.map(({ name: value }) => {
++                  const id = `${qtyId}-${option.name}-${value}`.replace(/\s+/g, "-");
++                  const soldOut = !valueAvailable(option.name, value);
++                  return (
++                    <div key={value}>
++                      <input
++                        type="radio"
++                        id={id}
++                        name={`option-${option.name}`}
++                        value={value}
++                        checked={selection[option.name] === value}
++                        onChange={() => setSelection((s) => ({ ...s, [option.name]: value }))}
++                        className="peer sr-only"
++                      />
++                      <label
++                        htmlFor={id}
++                        className={`inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center rounded-sm border px-3 font-display text-sm font-semibold peer-checked:border-ink peer-checked:bg-ink peer-checked:text-bg-elevated peer-focus-visible:outline peer-focus-visible:outline-3 peer-focus-visible:outline-offset-3 peer-focus-visible:outline-focus ${
++                          soldOut ? "border-line text-ink-muted line-through" : "border-line hover:border-lake"
++                        }`}
++                      >
++                        {value}
++                        {soldOut ? <span className="sr-only"> (sold out)</span> : null}
++                      </label>
++                    </div>
++                  );
++                })}
++              </div>
++            </fieldset>
++          ))
++        : null}
++
++      <form action={formAction} className="flex flex-wrap items-end gap-3">
++        <input type="hidden" name="merchandiseId" value={variant?.id ?? ""} />
++        <div className="flex flex-col gap-1">
++          <label htmlFor={qtyId} className="font-display text-sm font-semibold">
++            Quantity
++          </label>
++          <input
++            id={qtyId}
++            name="quantity"
++            type="number"
++            inputMode="numeric"
++            min={1}
++            max={20}
++            defaultValue={1}
++            className="min-h-11 w-20 rounded-sm border border-line bg-bg-elevated px-3 text-base"
++          />
++        </div>
++        <button
++          type="submit"
++          disabled={!available || pending}
++          aria-disabled={!available || pending}
++          className="min-h-11 flex-1 rounded-sm border border-accent bg-accent px-6 font-display text-base font-semibold text-white hover:bg-accent-hover disabled:cursor-not-allowed disabled:border-line disabled:bg-line disabled:text-ink-muted"
++        >
++          {!variant ? "Unavailable" : !available ? "Sold out" : pending ? "Adding…" : "Add to cart"}
++        </button>
++      </form>
++
++      <p role="status" aria-live="polite" className="m-0 min-h-6 text-sm">
++        {state ? (
++          <span className={state.ok ? "text-lake" : "text-accent-hover"}>{state.message}</span>
++        ) : null}
++      </p>
++    </div>
++  );
++}
+diff --git a/apps/web/lib/shopify/cart.ts b/apps/web/lib/shopify/cart.ts
+new file mode 100644
+index 0000000..fd265d1
+--- /dev/null
++++ b/apps/web/lib/shopify/cart.ts
+@@ -0,0 +1,119 @@
++import "server-only";
++import { cookies, headers } from "next/headers";
++import { z } from "zod";
++import { shopifyFetch } from "./client";
++import { isShopifyConfigured } from "./config";
++import {
++  CART_CREATE_MUTATION,
++  CART_LINES_ADD_MUTATION,
++  CART_LINES_REMOVE_MUTATION,
++  CART_LINES_UPDATE_MUTATION,
++  CART_QUERY,
++} from "./queries";
++import { cartSchema, userErrorsSchema, type Cart } from "./schemas";
++
++/**
++ * Per-buyer cart. Never cached: it lives in Shopify, keyed by an ID kept in an
++ * httpOnly cookie, so the browser never holds a token or talks to Shopify.
++ */
++export const CART_COOKIE = "amm_cart";
++const CART_ID_PATTERN = /^gid:\/\/shopify\/Cart\/[A-Za-z0-9_-]+(\?key=[A-Za-z0-9]+)?$/;
++const CART_MAX_AGE = 60 * 60 * 24 * 14; // 14 days
++
++const mutationResult = z.object({ cart: cartSchema.nullable(), userErrors: userErrorsSchema });
++
++export async function getCartId() {
++  const id = (await cookies()).get(CART_COOKIE)?.value;
++  return id && CART_ID_PATTERN.test(id) ? id : undefined;
++}
++
++async function buyerIp() {
++  const h = await headers();
++  return h.get("x-forwarded-for")?.split(",")[0]?.trim() || h.get("x-real-ip") || undefined;
++}
++
++export async function getCart(): Promise<Cart | null> {
++  if (!isShopifyConfigured()) return null;
++  const cartId = await getCartId();
++  if (!cartId) return null;
++
++  const data = await shopifyFetch({
++    query: CART_QUERY,
++    variables: { cartId },
++    schema: z.object({ cart: cartSchema.nullable() }),
++    buyerIp: await buyerIp(),
++  });
++  // A completed or expired cart comes back null: treat it as empty.
++  return data.cart;
++}
++
++async function setCartCookie(cartId: string) {
++  (await cookies()).set(CART_COOKIE, cartId, {
++    httpOnly: true,
++    secure: process.env.NODE_ENV === "production",
++    sameSite: "lax",
++    path: "/",
++    maxAge: CART_MAX_AGE,
++  });
++}
++
++function unwrap(result: z.infer<typeof mutationResult>): Cart {
++  if (result.userErrors.length) throw new CartError(result.userErrors[0]!.message);
++  if (!result.cart) throw new CartError("Cart is unavailable.");
++  return result.cart;
++}
++
++export class CartError extends Error {}
++
++export async function addLine(merchandiseId: string, quantity: number) {
++  const ip = await buyerIp();
++  const lines = [{ merchandiseId, quantity }];
++  const cartId = await getCartId();
++
++  if (cartId) {
++    const data = await shopifyFetch({
++      query: CART_LINES_ADD_MUTATION,
++      variables: { cartId, lines },
++      schema: z.object({ cartLinesAdd: mutationResult }),
++      buyerIp: ip,
++    });
++    // An expired cart returns no cart: fall through and start a new one.
++    if (data.cartLinesAdd.cart || data.cartLinesAdd.userErrors.length) {
++      return unwrap(data.cartLinesAdd);
++    }
++  }
++
++  const created = await shopifyFetch({
++    query: CART_CREATE_MUTATION,
++    variables: { lines },
++    schema: z.object({ cartCreate: mutationResult }),
++    buyerIp: ip,
++  });
++  const cart = unwrap(created.cartCreate);
++  await setCartCookie(cart.id);
++  return cart;
++}
++
++export async function updateLine(lineId: string, quantity: number) {
++  const cartId = await getCartId();
++  if (!cartId) throw new CartError("Your cart has expired.");
++  const data = await shopifyFetch({
++    query: CART_LINES_UPDATE_MUTATION,
++    variables: { cartId, lines: [{ id: lineId, quantity }] },
++    schema: z.object({ cartLinesUpdate: mutationResult }),
++    buyerIp: await buyerIp(),
++  });
++  return unwrap(data.cartLinesUpdate);
++}
++
++export async function removeLine(lineId: string) {
++  const cartId = await getCartId();
++  if (!cartId) throw new CartError("Your cart has expired.");
++  const data = await shopifyFetch({
++    query: CART_LINES_REMOVE_MUTATION,
++    variables: { cartId, lineIds: [lineId] },
++    schema: z.object({ cartLinesRemove: mutationResult }),
++    buyerIp: await buyerIp(),
++  });
++  return unwrap(data.cartLinesRemove);
++}
+diff --git a/apps/web/lib/shopify/catalog.ts b/apps/web/lib/shopify/catalog.ts
+new file mode 100644
+index 0000000..2ea6a3f
+--- /dev/null
++++ b/apps/web/lib/shopify/catalog.ts
+@@ -0,0 +1,156 @@
++import "server-only";
++import { cacheLife, cacheTag } from "next/cache";
++import { z } from "zod";
++import { shopifyFetch } from "./client";
++import { isShopifyConfigured } from "./config";
++import {
++  COLLECTION_QUERY,
++  COLLECTIONS_QUERY,
++  POLICIES_QUERY,
++  PRODUCT_QUERY,
++  PRODUCTS_QUERY,
++  RECOMMENDATIONS_QUERY,
++  SEARCH_QUERY,
++} from "./queries";
++import {
++  collectionSchema,
++  collectionSummarySchema,
++  policySchema,
++  productCardSchema,
++  productSchema,
++  type ShopPolicy,
++} from "./schemas";
++
++/**
++ * Catalog reads. Cached with Cache Components and tagged `products`, so the
++ * Shopify webhook (app/api/shopify/webhook) can invalidate them on change.
++ */
++export const PRODUCTS_TAG = "products";
++
++const handleSchema = z.string().regex(/^[a-z0-9][a-z0-9-]{0,254}$/);
++
++function validHandle(handle: string) {
++  return handleSchema.safeParse(handle).success;
++}
++
++export async function getProducts(first = 24) {
++  "use cache";
++  cacheTag(PRODUCTS_TAG);
++  cacheLife("hours");
++  if (!isShopifyConfigured()) return [];
++
++  const data = await shopifyFetch({
++    query: PRODUCTS_QUERY,
++    variables: { first },
++    schema: z.object({ products: z.object({ nodes: z.array(productCardSchema) }) }),
++  });
++  return data.products.nodes;
++}
++
++export async function getCollections() {
++  "use cache";
++  cacheTag(PRODUCTS_TAG);
++  cacheLife("hours");
++  if (!isShopifyConfigured()) return [];
++
++  const data = await shopifyFetch({
++    query: COLLECTIONS_QUERY,
++    schema: z.object({ collections: z.object({ nodes: z.array(collectionSummarySchema) }) }),
++  });
++  // Shopify's default "Home page" collection is an internal grouping, not a browsable one.
++  return data.collections.nodes.filter((c) => c.handle !== "frontpage");
++}
++
++export async function getCollection(handle: string) {
++  "use cache";
++  cacheTag(PRODUCTS_TAG);
++  cacheLife("hours");
++  if (!isShopifyConfigured() || !validHandle(handle)) return null;
++
++  const data = await shopifyFetch({
++    query: COLLECTION_QUERY,
++    variables: { handle },
++    schema: z.object({ collection: collectionSchema.nullable() }),
++  });
++  return data.collection;
++}
++
++export async function getProduct(handle: string) {
++  "use cache";
++  cacheTag(PRODUCTS_TAG);
++  cacheLife("hours");
++  if (!isShopifyConfigured() || !validHandle(handle)) return null;
++
++  const data = await shopifyFetch({
++    query: PRODUCT_QUERY,
++    variables: { handle },
++    schema: z.object({ product: productSchema.nullable() }),
++  });
++  return data.product;
++}
++
++export async function getRecommendations(productId: string) {
++  "use cache";
++  cacheTag(PRODUCTS_TAG);
++  cacheLife("hours");
++  if (!isShopifyConfigured()) return [];
++
++  const data = await shopifyFetch({
++    query: RECOMMENDATIONS_QUERY,
++    variables: { productId },
++    schema: z.object({ productRecommendations: z.array(productCardSchema).nullable() }),
++  });
++  return (data.productRecommendations ?? []).slice(0, 4);
++}
++
++export async function searchProducts(query: string) {
++  "use cache";
++  cacheTag(PRODUCTS_TAG);
++  cacheLife("minutes");
++  const q = query.trim().slice(0, 100);
++  if (!isShopifyConfigured() || !q) return [];
++
++  const data = await shopifyFetch({
++    query: SEARCH_QUERY,
++    variables: { query: q },
++    // Non-product nodes come back as {} and are dropped.
++    schema: z.object({
++      search: z.object({ nodes: z.array(z.union([productCardSchema, z.object({})])) }),
++    }),
++  });
++  return data.search.nodes.filter((n): n is z.infer<typeof productCardSchema> => "handle" in n);
++}
++
++export const POLICY_HANDLES = [
++  "shipping-policy",
++  "refund-policy",
++  "privacy-policy",
++  "terms-of-service",
++] as const;
++export type PolicyHandle = (typeof POLICY_HANDLES)[number];
++
++export async function getPolicies(): Promise<Partial<Record<PolicyHandle, ShopPolicy>>> {
++  "use cache";
++  cacheTag(PRODUCTS_TAG);
++  cacheLife("days");
++  if (!isShopifyConfigured()) return {};
++
++  const data = await shopifyFetch({
++    query: POLICIES_QUERY,
++    schema: z.object({
++      shop: z.object({
++        refundPolicy: policySchema.nullable(),
++        privacyPolicy: policySchema.nullable(),
++        termsOfService: policySchema.nullable(),
++        shippingPolicy: policySchema.nullable(),
++      }),
++    }),
++  });
++  const { shop } = data;
++  return {
++    ...(shop.shippingPolicy && { "shipping-policy": shop.shippingPolicy }),
++    ...(shop.refundPolicy && { "refund-policy": shop.refundPolicy }),
++    ...(shop.privacyPolicy && { "privacy-policy": shop.privacyPolicy }),
++    ...(shop.termsOfService && { "terms-of-service": shop.termsOfService }),
++  };
++}
+diff --git a/apps/web/lib/shopify/client.ts b/apps/web/lib/shopify/client.ts
+new file mode 100644
+index 0000000..d6bdd9b
+--- /dev/null
++++ b/apps/web/lib/shopify/client.ts
+@@ -0,0 +1,65 @@
++import "server-only";
++import type { z } from "zod";
++import { shopifyConfig, storefrontEndpoint } from "./config";
++
++export class ShopifyError extends Error {
++  constructor(message: string, readonly status?: number) {
++    super(message);
++    this.name = "ShopifyError";
++  }
++}
++
++type FetchOptions<S extends z.ZodType> = {
++  query: string;
++  variables?: Record<string, unknown>;
++  /** Schema for the `data` object. */
++  schema: S;
++  /** Buyer IP, forwarded on cart calls so Shopify rate-limits per buyer, not per server. */
++  buyerIp?: string;
++};
++
++/**
++ * Server-only Storefront API call with the private token.
++ * Caching is decided by the caller (`'use cache'` for catalog reads, none for carts).
++ */
++export async function shopifyFetch<S extends z.ZodType>({
++  query,
++  variables,
++  schema,
++  buyerIp,
++}: FetchOptions<S>): Promise<z.infer<S>> {
++  const headers: Record<string, string> = {
++    "Content-Type": "application/json",
++    Accept: "application/json",
++    "Shopify-Storefront-Private-Token": shopifyConfig.privateToken ?? "",
++  };
++  if (buyerIp && buyerIp !== "unknown") headers["Shopify-Storefront-Buyer-IP"] = buyerIp;
++
++  let response: Response;
++  try {
++    response = await fetch(storefrontEndpoint(), {
++      method: "POST",
++      headers,
++      body: JSON.stringify({ query, variables }),
++      cache: "no-store",
++      signal: AbortSignal.timeout(8000),
++    });
++  } catch (error) {
++    throw new ShopifyError(`Storefront API unreachable: ${(error as Error).message}`);
++  }
++
++  if (!response.ok) {
++    throw new ShopifyError(`Storefront API returned HTTP ${response.status}`, response.status);
++  }
++
++  const payload = (await response.json()) as { data?: unknown; errors?: { message: string }[] };
++  if (payload.errors?.length) {
++    throw new ShopifyError(payload.errors.map((e) => e.message).join("; "));
++  }
++
++  const parsed = schema.safeParse(payload.data);
++  if (!parsed.success) {
++    throw new ShopifyError(`Unexpected Storefront API response: ${parsed.error.message}`);
++  }
++  return parsed.data;
++}
+diff --git a/apps/web/lib/shopify/config.ts b/apps/web/lib/shopify/config.ts
+new file mode 100644
+index 0000000..4b166c1
+--- /dev/null
++++ b/apps/web/lib/shopify/config.ts
+@@ -0,0 +1,67 @@
++import "server-only";
++
++/**
++ * Shopify Storefront configuration, read from env on the server only.
++ * Nothing here is exposed to the browser: there is no NEXT_PUBLIC_ Shopify value.
++ */
++
++const DEFAULT_API_VERSION = "2026-10";
++
++function clean(value: string | undefined) {
++  return value?.trim() || undefined;
++}
++
++export const shopifyConfig = {
++  storeDomain: clean(process.env.SHOPIFY_STORE_DOMAIN),
++  privateToken: clean(process.env.SHOPIFY_STOREFRONT_PRIVATE_TOKEN),
++  apiVersion: clean(process.env.SHOPIFY_API_VERSION) ?? DEFAULT_API_VERSION,
++  /** Custom checkout host, e.g. checkout.andremcmade.com */
++  checkoutDomain: clean(process.env.SHOPIFY_CHECKOUT_DOMAIN),
++  webhookSecret: clean(process.env.SHOPIFY_WEBHOOK_SECRET),
++  /** Local testing only: point at a mock Storefront API on localhost. */
++  endpointOverride: clean(process.env.SHOPIFY_STOREFRONT_ENDPOINT),
++};
++
++export function isShopifyConfigured() {
++  return Boolean(shopifyConfig.storeDomain && shopifyConfig.privateToken);
++}
++
++function isLocalhost(url: URL) {
++  return url.hostname === "localhost" || url.hostname === "127.0.0.1";
++}
++
++export function storefrontEndpoint() {
++  if (shopifyConfig.endpointOverride) {
++    const url = new URL(shopifyConfig.endpointOverride);
++    // Never let an override send the private token anywhere but this machine.
++    if (!isLocalhost(url)) {
++      throw new Error("SHOPIFY_STOREFRONT_ENDPOINT may only point at localhost.");
++    }
++    return url.toString();
++  }
++  const domain = shopifyConfig.storeDomain?.replace(/^https?:\/\//, "").replace(/\/+$/, "");
++  return `https://${domain}/api/${shopifyConfig.apiVersion}/graphql.json`;
++}
++
++/**
++ * Only send buyers to a checkout host we expect. Guards against a tampered or
++ * misconfigured checkoutUrl (for example, the shop's primary domain pointing
++ * back at this site, which would 404).
++ */
++export function safeCheckoutUrl(raw: string): string | null {
++  let url: URL;
++  try {
++    url = new URL(raw);
++  } catch {
++    return null;
++  }
++  const local = shopifyConfig.endpointOverride && isLocalhost(url);
++  if (url.protocol !== "https:" && !local) return null;
++
++  const allowed = [shopifyConfig.storeDomain, shopifyConfig.checkoutDomain]
++    .filter(Boolean)
++    .map((host) => host!.replace(/^https?:\/\//, "").replace(/\/+$/, "").toLowerCase());
++  const host = url.host.toLowerCase();
++  if (local || allowed.includes(host) || host.endsWith(".myshopify.com")) return url.toString();
++  return null;
++}
+diff --git a/apps/web/lib/shopify/format.ts b/apps/web/lib/shopify/format.ts
+new file mode 100644
+index 0000000..829c28c
+--- /dev/null
++++ b/apps/web/lib/shopify/format.ts
+@@ -0,0 +1,41 @@
++import type { Money } from "./schemas";
++
++const formatters = new Map<string, Intl.NumberFormat>();
++
++export function formatMoney({ amount, currencyCode }: Money) {
++  let f = formatters.get(currencyCode);
++  if (!f) {
++    f = new Intl.NumberFormat("en-US", { style: "currency", currency: currencyCode });
++    formatters.set(currencyCode, f);
++  }
++  return f.format(Number(amount));
++}
++
++export function formatPriceRange(min: Money, max: Money) {
++  return min.amount === max.amount
++    ? formatMoney(min)
++    : `From ${formatMoney(min)}`;
++}
++
++/** Split Shopify plain-text descriptions into paragraphs (no HTML is rendered). */
++export function paragraphs(text: string) {
++  return text
++    .split(/\n{2,}|\r\n\r\n/)
++    .map((p) => p.trim())
++    .filter(Boolean);
++}
++
++/** Turn Shopify policy HTML into plain paragraphs without rendering any markup. */
++export function htmlToParagraphs(html: string) {
++  const text = html
++    .replace(/<\s*(br|\/p|\/div|\/h[1-6]|\/li)\s*\/?>/gi, "\n\n")
++    .replace(/<li[^>]*>/gi, "• ")
++    .replace(/<[^>]+>/g, "")
++    .replace(/&nbsp;/g, " ")
++    .replace(/&amp;/g, "&")
++    .replace(/&lt;/g, "<")
++    .replace(/&gt;/g, ">")
++    .replace(/&quot;/g, '"')
++    .replace(/&#39;|&apos;/g, "'");
++  return paragraphs(text);
++}
+diff --git a/apps/web/lib/shopify/queries.ts b/apps/web/lib/shopify/queries.ts
+new file mode 100644
+index 0000000..dd14f8a
+--- /dev/null
++++ b/apps/web/lib/shopify/queries.ts
+@@ -0,0 +1,213 @@
++/** Storefront API GraphQL documents. Fields here must match ./schemas.ts. */
++
++const IMAGE = /* GraphQL */ `
++  fragment ImageFields on Image {
++    url
++    altText
++    width
++    height
++  }
++`;
++
++const MONEY = /* GraphQL */ `
++  fragment MoneyFields on MoneyV2 {
++    amount
++    currencyCode
++  }
++`;
++
++const PRODUCT_CARD = /* GraphQL */ `
++  fragment ProductCardFields on Product {
++    id
++    handle
++    title
++    availableForSale
++    featuredImage { ...ImageFields }
++    priceRange {
++      minVariantPrice { ...MoneyFields }
++      maxVariantPrice { ...MoneyFields }
++    }
++  }
++  ${IMAGE}
++  ${MONEY}
++`;
++
++export const PRODUCTS_QUERY = /* GraphQL */ `
++  query Products($first: Int!) {
++    products(first: $first, sortKey: CREATED_AT, reverse: true) {
++      nodes { ...ProductCardFields }
++    }
++  }
++  ${PRODUCT_CARD}
++`;
++
++export const COLLECTIONS_QUERY = /* GraphQL */ `
++  query Collections {
++    collections(first: 20, sortKey: TITLE) {
++      nodes { handle title description }
++    }
++  }
++`;
++
++export const COLLECTION_QUERY = /* GraphQL */ `
++  query Collection($handle: String!) {
++    collection(handle: $handle) {
++      handle
++      title
++      description
++      seo { title description }
++      products(first: 48) {
++        nodes { ...ProductCardFields }
++      }
++    }
++  }
++  ${PRODUCT_CARD}
++`;
++
++export const PRODUCT_QUERY = /* GraphQL */ `
++  query Product($handle: String!) {
++    product(handle: $handle) {
++      ...ProductCardFields
++      description
++      productType
++      vendor
++      seo { title description }
++      images(first: 10) { nodes { ...ImageFields } }
++      options { name optionValues { name } }
++      variants(first: 100) {
++        nodes {
++          id
++          title
++          availableForSale
++          selectedOptions { name value }
++          price { ...MoneyFields }
++          compareAtPrice { ...MoneyFields }
++          image { ...ImageFields }
++        }
++      }
++    }
++  }
++  ${PRODUCT_CARD}
++`;
++
++export const RECOMMENDATIONS_QUERY = /* GraphQL */ `
++  query Recommendations($productId: ID!) {
++    productRecommendations(productId: $productId) {
++      ...ProductCardFields
++    }
++  }
++  ${PRODUCT_CARD}
++`;
++
++export const SEARCH_QUERY = /* GraphQL */ `
++  query Search($query: String!) {
++    search(query: $query, first: 24, types: [PRODUCT]) {
++      nodes {
++        ... on Product { ...ProductCardFields }
++      }
++    }
++  }
++  ${PRODUCT_CARD}
++`;
++
++const POLICY = /* GraphQL */ `
++  fragment PolicyFields on ShopPolicy {
++    title
++    handle
++    body
++    url
++  }
++`;
++
++export const POLICIES_QUERY = /* GraphQL */ `
++  query Policies {
++    shop {
++      refundPolicy { ...PolicyFields }
++      privacyPolicy { ...PolicyFields }
++      termsOfService { ...PolicyFields }
++      shippingPolicy { ...PolicyFields }
++    }
++  }
++  ${POLICY}
++`;
++
++const CART = /* GraphQL */ `
++  fragment CartFields on Cart {
++    id
++    checkoutUrl
++    totalQuantity
++    cost {
++      subtotalAmount { ...MoneyFields }
++      totalAmount { ...MoneyFields }
++    }
++    lines(first: 100) {
++      nodes {
++        id
++        quantity
++        cost { totalAmount { ...MoneyFields } }
++        merchandise {
++          ... on ProductVariant {
++            id
++            title
++            image { ...ImageFields }
++            selectedOptions { name value }
++            product {
++              handle
++              title
++              featuredImage { ...ImageFields }
++            }
++          }
++        }
++      }
++    }
++  }
++  ${IMAGE}
++  ${MONEY}
++`;
++
++export const CART_QUERY = /* GraphQL */ `
++  query Cart($cartId: ID!) {
++    cart(id: $cartId) { ...CartFields }
++  }
++  ${CART}
++`;
++
++export const CART_CREATE_MUTATION = /* GraphQL */ `
++  mutation CartCreate($lines: [CartLineInput!]) {
++    cartCreate(input: { lines: $lines }) {
++      cart { ...CartFields }
++      userErrors { field message }
++    }
++  }
++  ${CART}
++`;
++
++export const CART_LINES_ADD_MUTATION = /* GraphQL */ `
++  mutation CartLinesAdd($cartId: ID!, $lines: [CartLineInput!]!) {
++    cartLinesAdd(cartId: $cartId, lines: $lines) {
++      cart { ...CartFields }
++      userErrors { field message }
++    }
++  }
++  ${CART}
++`;
++
++export const CART_LINES_UPDATE_MUTATION = /* GraphQL */ `
++  mutation CartLinesUpdate($cartId: ID!, $lines: [CartLineUpdateInput!]!) {
++    cartLinesUpdate(cartId: $cartId, lines: $lines) {
++      cart { ...CartFields }
++      userErrors { field message }
++    }
++  }
++  ${CART}
++`;
++
++export const CART_LINES_REMOVE_MUTATION = /* GraphQL */ `
++  mutation CartLinesRemove($cartId: ID!, $lineIds: [ID!]!) {
++    cartLinesRemove(cartId: $cartId, lineIds: $lineIds) {
++      cart { ...CartFields }
++      userErrors { field message }
++    }
++  }
++  ${CART}
++`;
+diff --git a/apps/web/lib/shopify/schemas.ts b/apps/web/lib/shopify/schemas.ts
+new file mode 100644
+index 0000000..6045b67
+--- /dev/null
++++ b/apps/web/lib/shopify/schemas.ts
+@@ -0,0 +1,115 @@
++import { z } from "zod";
++
++/**
++ * Zod schemas for every Storefront API response the site uses.
++ * Responses are parsed, not trusted: an unexpected shape fails loudly on the
++ * server instead of rendering half a page.
++ */
++
++export const moneySchema = z.object({
++  amount: z.string(),
++  currencyCode: z.string().length(3),
++});
++export type Money = z.infer<typeof moneySchema>;
++
++export const imageSchema = z.object({
++  url: z.url(),
++  altText: z.string().nullable(),
++  width: z.number().int().positive().nullable(),
++  height: z.number().int().positive().nullable(),
++});
++export type ShopImage = z.infer<typeof imageSchema>;
++
++const selectedOptionSchema = z.object({ name: z.string(), value: z.string() });
++
++export const productCardSchema = z.object({
++  id: z.string(),
++  handle: z.string(),
++  title: z.string(),
++  availableForSale: z.boolean(),
++  featuredImage: imageSchema.nullable(),
++  priceRange: z.object({
++    minVariantPrice: moneySchema,
++    maxVariantPrice: moneySchema,
++  }),
++});
++export type ProductCard = z.infer<typeof productCardSchema>;
++
++export const variantSchema = z.object({
++  id: z.string(),
++  title: z.string(),
++  availableForSale: z.boolean(),
++  selectedOptions: z.array(selectedOptionSchema),
++  price: moneySchema,
++  compareAtPrice: moneySchema.nullable(),
++  image: imageSchema.nullable(),
++});
++export type ProductVariant = z.infer<typeof variantSchema>;
++
++export const productSchema = productCardSchema.extend({
++  description: z.string(),
++  productType: z.string(),
++  vendor: z.string(),
++  seo: z.object({ title: z.string().nullable(), description: z.string().nullable() }),
++  images: z.object({ nodes: z.array(imageSchema) }),
++  options: z.array(
++    z.object({
++      name: z.string(),
++      optionValues: z.array(z.object({ name: z.string() })),
++    }),
++  ),
++  variants: z.object({ nodes: z.array(variantSchema) }),
++});
++export type Product = z.infer<typeof productSchema>;
++
++export const collectionSummarySchema = z.object({
++  handle: z.string(),
++  title: z.string(),
++  description: z.string(),
++});
++export type CollectionSummary = z.infer<typeof collectionSummarySchema>;
++
++export const collectionSchema = collectionSummarySchema.extend({
++  seo: z.object({ title: z.string().nullable(), description: z.string().nullable() }),
++  products: z.object({ nodes: z.array(productCardSchema) }),
++});
++export type Collection = z.infer<typeof collectionSchema>;
++
++export const policySchema = z.object({
++  title: z.string(),
++  handle: z.string(),
++  body: z.string(),
++  url: z.url(),
++});
++export type ShopPolicy = z.infer<typeof policySchema>;
++
++export const cartLineSchema = z.object({
++  id: z.string(),
++  quantity: z.number().int().nonnegative(),
++  cost: z.object({ totalAmount: moneySchema }),
++  merchandise: z.object({
++    id: z.string(),
++    title: z.string(),
++    image: imageSchema.nullable(),
++    selectedOptions: z.array(selectedOptionSchema),
++    product: z.object({
++      handle: z.string(),
++      title: z.string(),
++      featuredImage: imageSchema.nullable(),
++    }),
++  }),
++});
++export type CartLine = z.infer<typeof cartLineSchema>;
++
++export const cartSchema = z.object({
++  id: z.string(),
++  checkoutUrl: z.url(),
++  totalQuantity: z.number().int().nonnegative(),
++  cost: z.object({ subtotalAmount: moneySchema, totalAmount: moneySchema }),
++  lines: z.object({ nodes: z.array(cartLineSchema) }),
++});
++export type Cart = z.infer<typeof cartSchema>;
++
++export const userErrorsSchema = z.array(
++  z.object({ field: z.array(z.string()).nullable(), message: z.string() }),
++);
+diff --git a/apps/web/next.config.ts b/apps/web/next.config.ts
+index 0fc401e..351461a 100644
+--- a/apps/web/next.config.ts
++++ b/apps/web/next.config.ts
+@@ -5,7 +5,47 @@ import { fileURLToPath } from "node:url";
+ const appDir = path.dirname(fileURLToPath(import.meta.url));
+ const repoRoot = path.join(appDir, "../..");
+ 
++const isDev = process.env.NODE_ENV !== "production";
++
++// Local Storefront mock (see scripts/shopify-mock.mjs) serves images from localhost.
++const mockOrigin = process.env.SHOPIFY_STOREFRONT_ENDPOINT
++  ? new URL(process.env.SHOPIFY_STOREFRONT_ENDPOINT)
++  : null;
++const localMock = mockOrigin && ["localhost", "127.0.0.1"].includes(mockOrigin.hostname) ? mockOrigin : null;
++
++/**
++ * Security headers for every route.
++ * script-src keeps 'unsafe-inline' because Next's prerendered (PPR) pages carry
++ * inline bootstrap scripts; nonces would force every page to render per request.
++ * Card data never touches this origin: checkout is hosted by Shopify.
++ */
++const csp = [
++  "default-src 'self'",
++  `script-src 'self' 'unsafe-inline'${isDev ? " 'unsafe-eval'" : ""}`,
++  "style-src 'self' 'unsafe-inline'",
++  `img-src 'self' data: blob: https://cdn.shopify.com${localMock ? ` ${localMock.origin}` : ""}`,
++  "font-src 'self'",
++  `connect-src 'self'${isDev ? " ws: wss:" : ""}`,
++  "frame-ancestors 'none'",
++  "base-uri 'self'",
++  "form-action 'self'",
++  "object-src 'none'",
++  ...(isDev ? [] : ["upgrade-insecure-requests"]),
++].join("; ");
++
++const securityHeaders = [
++  { key: "Content-Security-Policy", value: csp },
++  { key: "Strict-Transport-Security", value: "max-age=63072000; includeSubDomains; preload" },
++  { key: "X-Content-Type-Options", value: "nosniff" },
++  { key: "X-Frame-Options", value: "DENY" },
++  { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
++  { key: "Permissions-Policy", value: "camera=(), microphone=(), geolocation=(), payment=()" },
++];
++
+ const nextConfig: NextConfig = {
++  async headers() {
++    return [{ source: "/:path*", headers: securityHeaders }];
++  },
+   cacheComponents: true,
+   partialPrefetching: true,
+   // Include monorepo MDX when deploying with Root Directory = apps/web
+@@ -23,6 +63,15 @@ const nextConfig: NextConfig = {
+     dangerouslyAllowSVG: true,
+     contentDispositionType: "inline",
+     contentSecurityPolicy: "default-src 'self'; script-src 'none'; sandbox;",
++    // Only true while testing against the localhost mock.
++    dangerouslyAllowLocalIP: Boolean(localMock),
++    // Product images from Shopify's CDN (and a local mock when testing).
++    remotePatterns: [
++      { protocol: "https", hostname: "cdn.shopify.com", pathname: "/**" },
++      ...(localMock
++        ? [{ protocol: localMock.protocol.replace(":", "") as "http" | "https", hostname: localMock.hostname, port: localMock.port, pathname: "/**" }]
++        : []),
++    ],
+   },
+   turbopack: {
+     rules: {
+diff --git a/apps/web/package.json b/apps/web/package.json
+index 57e92f3..23e49a1 100644
+--- a/apps/web/package.json
++++ b/apps/web/package.json
+@@ -6,17 +6,20 @@
+     "dev": "next dev",
+     "build": "next build",
+     "start": "next start",
+-    "lint": "eslint"
++    "lint": "eslint",
++    "shop:mock": "node scripts/shopify-mock.mjs",
++    "typecheck": "tsc --noEmit"
+   },
+   "dependencies": {
+     "fast-glob": "^3.3.3",
+     "gray-matter": "^4.0.3",
+-    "next": "16.4.0",
++    "next": "16.4.6",
+     "next-mdx-remote": "^6.0.0",
+     "react": "19.3.0",
+     "react-dom": "19.3.0",
+     "resend": "^6.33.0",
+-    "zod": "^4.6.5"
++    "server-only": "^0.0.1",
++    "zod": "^4.6.7"
+   },
+   "devDependencies": {
+     "@tailwindcss/turbopack": "^4",
+@@ -25,7 +28,7 @@
+     "@types/react": "^19",
+     "@types/react-dom": "^19",
+     "eslint": "^9",
+-    "eslint-config-next": "16.4.0",
++    "eslint-config-next": "16.4.6",
+     "tailwindcss": "^4",
+     "typescript": "^5"
+   }
+diff --git a/apps/web/scripts/shopify-mock.mjs b/apps/web/scripts/shopify-mock.mjs
+new file mode 100644
+index 0000000..1135931
+--- /dev/null
++++ b/apps/web/scripts/shopify-mock.mjs
+@@ -0,0 +1,205 @@
++#!/usr/bin/env node
++/**
++ * Minimal Storefront API mock for local development and testing.
++ *
++ *   pnpm --filter @andremcmade/web shop:mock          # http://localhost:4010/graphql
++ *
++ * Then run the site with:
++ *   SHOPIFY_STORE_DOMAIN=mock.myshopify.com SHOPIFY_STOREFRONT_PRIVATE_TOKEN=mock \
++ *   SHOPIFY_STOREFRONT_ENDPOINT=http://localhost:4010/graphql pnpm dev
++ *
++ * It answers only the operations the site sends (matched by operation name),
++ * keeps carts in memory, and serves placeholder product images as SVG.
++ */
++import { createServer } from "node:http";
++
++const PORT = Number(process.env.MOCK_PORT ?? 4010);
++const ORIGIN = `http://localhost:${PORT}`;
++const usd = (amount) => ({ amount: amount.toFixed(1), currencyCode: "USD" });
++const img = (name, alt) => ({ url: `${ORIGIN}/img/${name}.svg`, altText: alt, width: 1200, height: 1200 });
++
++const PALETTE = { ink: "#12151a", lake: "#145f73", amber: "#b45309", concrete: "#e6e9ee" };
++
++function product({ id, handle, title, type, price, sizes, colors, soldOut = [], description }) {
++  const variants = [];
++  let n = 1;
++  for (const color of colors) {
++    for (const size of sizes) {
++      const vid = `gid://shopify/ProductVariant/${id}${String(n++).padStart(2, "0")}`;
++      const opts = [];
++      if (colors.length > 1 || color !== "Default") opts.push({ name: "Color", value: color });
++      if (sizes.length > 1 || size !== "Default Title") opts.push({ name: "Size", value: size });
++      variants.push({
++        id: vid,
++        title: opts.length ? opts.map((o) => o.value).join(" / ") : "Default Title",
++        availableForSale: !soldOut.includes(`${color}/${size}`),
++        selectedOptions: opts.length ? opts : [{ name: "Title", value: "Default Title" }],
++        price: usd(price),
++        compareAtPrice: null,
++        image: null,
++      });
++    }
++  }
++  const options = [];
++  if (colors.length > 1 || colors[0] !== "Default") options.push({ name: "Color", optionValues: colors.map((name) => ({ name })) });
++  if (sizes.length > 1 || sizes[0] !== "Default Title") options.push({ name: "Size", optionValues: sizes.map((name) => ({ name })) });
++  if (!options.length) options.push({ name: "Title", optionValues: [{ name: "Default Title" }] });
++  return {
++    id: `gid://shopify/Product/${id}`,
++    handle,
++    title,
++    availableForSale: variants.some((v) => v.availableForSale),
++    featuredImage: img(handle, `${title}, front`),
++    priceRange: { minVariantPrice: usd(price), maxVariantPrice: usd(price) },
++    description,
++    productType: type,
++    vendor: "andremcmade",
++    seo: { title: null, description: null },
++    images: { nodes: [img(handle, `${title}, front`), img(`${handle}-detail`, `${title}, print detail`)] },
++    options,
++    variants: { nodes: variants },
++  };
++}
++
++const PRODUCTS = [
++  product({ id: 101, handle: "signal-tee", title: "Signal Tee", type: "T-shirt", price: 32, sizes: ["S", "M", "L", "XL"], colors: ["Ink", "Lake"], soldOut: ["Lake/XL"], description: "Heavyweight cotton tee with the andremcmade signal mark.\n\nPrinted to order in the US." }),
++  product({ id: 102, handle: "build-log-hoodie", title: "Build Log Hoodie", type: "Hoodie", price: 58, sizes: ["S", "M", "L", "XL"], colors: ["Ink"], description: "Midweight fleece hoodie. Back print: a build log that never ends." }),
++  product({ id: 103, handle: "am-dad-hat", title: "AM Dad Hat", type: "Hat", price: 28, sizes: ["Default Title"], colors: ["Default"], description: "Embroidered AM monogram on an unstructured cotton cap." }),
++  product({ id: 104, handle: "lake-desk-mat", title: "Lake Desk Mat", type: "Desk mat", price: 30, sizes: ["Default Title"], colors: ["Default"], description: "Large stitched-edge desk mat in lake blue." }),
++  product({ id: 105, handle: "sticker-pack", title: "Sticker Pack", type: "Stickers", price: 8, sizes: ["Default Title"], colors: ["Default"], description: "Five vinyl stickers." }),
++  product({ id: 106, handle: "made-in-chicago-mug", title: "Made in Chicago Mug", type: "Mug", price: 18, sizes: ["Default Title"], colors: ["Default"], soldOut: ["Default/Default Title"], description: "11 oz ceramic mug." }),
++];
++
++const COLLECTIONS = [
++  { handle: "frontpage", title: "Home page", description: "", products: PRODUCTS },
++  { handle: "apparel", title: "Apparel", description: "Tees, hoodies and hats.", products: PRODUCTS.slice(0, 3) },
++  { handle: "desk", title: "Desk", description: "For the workspace.", products: PRODUCTS.slice(3) },
++];
++
++const POLICY = (title, handle) => ({
++  title,
++  handle,
++  body: `<h2>${title}</h2><p>Sample ${title.toLowerCase()} text for local testing.</p><ul><li>Point one</li><li>Point two &amp; three</li></ul>`,
++  url: `https://mock.myshopify.com/policies/${handle}`,
++});
++
++const card = ({ id, handle, title, availableForSale, featuredImage, priceRange }) => ({ id, handle, title, availableForSale, featuredImage, priceRange });
++const carts = new Map();
++let cartSeq = 1;
++let lineSeq = 1;
++
++function variantById(id) {
++  for (const p of PRODUCTS) {
++    const v = p.variants.nodes.find((x) => x.id === id);
++    if (v) return { p, v };
++  }
++  return null;
++}
++
++function cartView(cart) {
++  const nodes = cart.lines.map((l) => {
++    const { p, v } = variantById(l.merchandiseId);
++    return {
++      id: l.id,
++      quantity: l.quantity,
++      cost: { totalAmount: usd(Number(v.price.amount) * l.quantity) },
++      merchandise: { id: v.id, title: v.title, image: v.image, selectedOptions: v.selectedOptions, product: { handle: p.handle, title: p.title, featuredImage: p.featuredImage } },
++    };
++  });
++  const subtotal = nodes.reduce((s, n) => s + Number(n.cost.totalAmount.amount), 0);
++  return {
++    id: cart.id,
++    checkoutUrl: `https://mock.myshopify.com/cart/c/${cart.id.split("/").pop()}`,
++    totalQuantity: cart.lines.reduce((s, l) => s + l.quantity, 0),
++    cost: { subtotalAmount: usd(subtotal), totalAmount: usd(subtotal) },
++    lines: { nodes },
++  };
++}
++
++function addLines(cart, lines) {
++  for (const { merchandiseId, quantity } of lines) {
++    const hit = variantById(merchandiseId);
++    if (!hit) return [{ field: ["lines"], message: "The merchandise does not exist." }];
++    if (!hit.v.availableForSale) return [{ field: ["lines"], message: "This item is sold out." }];
++    const existing = cart.lines.find((l) => l.merchandiseId === merchandiseId);
++    if (existing) existing.quantity += quantity;
++    else cart.lines.push({ id: `gid://shopify/CartLine/${lineSeq++}`, merchandiseId, quantity });
++  }
++  return [];
++}
++
++const handlers = {
++  Products: ({ first }) => ({ products: { nodes: PRODUCTS.slice(0, first).map(card) } }),
++  Collections: () => ({ collections: { nodes: COLLECTIONS.map(({ handle, title, description }) => ({ handle, title, description })) } }),
++  Collection: ({ handle }) => {
++    const c = COLLECTIONS.find((x) => x.handle === handle);
++    return { collection: c ? { handle: c.handle, title: c.title, description: c.description, seo: { title: null, description: null }, products: { nodes: c.products.map(card) } } : null };
++  },
++  Product: ({ handle }) => ({ product: PRODUCTS.find((p) => p.handle === handle) ?? null }),
++  Recommendations: ({ productId }) => ({ productRecommendations: PRODUCTS.filter((p) => p.id !== productId).slice(0, 3).map(card) }),
++  Search: ({ query }) => ({ search: { nodes: PRODUCTS.filter((p) => p.title.toLowerCase().includes(query.toLowerCase())).map(card) } }),
++  Policies: () => ({ shop: { refundPolicy: POLICY("Refund policy", "refund-policy"), privacyPolicy: POLICY("Privacy policy", "privacy-policy"), termsOfService: POLICY("Terms of service", "terms-of-service"), shippingPolicy: POLICY("Shipping policy", "shipping-policy") } }),
++  Cart: ({ cartId }) => ({ cart: carts.has(cartId) ? cartView(carts.get(cartId)) : null }),
++  CartCreate: ({ lines = [] }) => {
++    const cart = { id: `gid://shopify/Cart/mock${cartSeq++}?key=abc123`, lines: [] };
++    const userErrors = addLines(cart, lines);
++    if (!userErrors.length) carts.set(cart.id, cart);
++    return { cartCreate: { cart: userErrors.length ? null : cartView(cart), userErrors } };
++  },
++  CartLinesAdd: ({ cartId, lines }) => {
++    const cart = carts.get(cartId);
++    if (!cart) return { cartLinesAdd: { cart: null, userErrors: [] } };
++    const userErrors = addLines(cart, lines);
++    return { cartLinesAdd: { cart: cartView(cart), userErrors } };
++  },
++  CartLinesUpdate: ({ cartId, lines }) => {
++    const cart = carts.get(cartId);
++    if (!cart) return { cartLinesUpdate: { cart: null, userErrors: [{ field: null, message: "Cart not found." }] } };
++    for (const { id, quantity } of lines) {
++      const line = cart.lines.find((l) => l.id === id);
++      if (line) line.quantity = quantity;
++    }
++    cart.lines = cart.lines.filter((l) => l.quantity > 0);
++    return { cartLinesUpdate: { cart: cartView(cart), userErrors: [] } };
++  },
++  CartLinesRemove: ({ cartId, lineIds }) => {
++    const cart = carts.get(cartId);
++    if (!cart) return { cartLinesRemove: { cart: null, userErrors: [{ field: null, message: "Cart not found." }] } };
++    cart.lines = cart.lines.filter((l) => !lineIds.includes(l.id));
++    return { cartLinesRemove: { cart: cartView(cart), userErrors: [] } };
++  },
++};
++
++function svg(name) {
++  const detail = name.endsWith("-detail");
++  const label = name.replace(/-detail$/, "").replace(/-/g, " ").toUpperCase();
++  const bg = detail ? PALETTE.lake : PALETTE.concrete;
++  const fg = detail ? PALETTE.concrete : PALETTE.ink;
++  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 1200"><rect width="1200" height="1200" fill="${bg}"/><rect x="300" y="300" width="600" height="600" rx="40" fill="none" stroke="${PALETTE.amber}" stroke-width="24"/><text x="600" y="620" font-family="sans-serif" font-size="64" font-weight="700" text-anchor="middle" fill="${fg}">${label}</text></svg>`;
++}
++
++createServer((req, res) => {
++  if (req.method === "GET" && req.url?.startsWith("/img/")) {
++    const name = req.url.slice(5).replace(/\.svg$/, "").replace(/[^a-z0-9-]/g, "");
++    res.writeHead(200, { "Content-Type": "image/svg+xml" });
++    return res.end(svg(name));
++  }
++  if (req.method !== "POST" || req.url !== "/graphql") {
++    res.writeHead(404);
++    return res.end();
++  }
++  if (!req.headers["shopify-storefront-private-token"]) {
++    res.writeHead(401, { "Content-Type": "application/json" });
++    return res.end(JSON.stringify({ errors: [{ message: "Missing private token" }] }));
++  }
++  let body = "";
++  req.on("data", (c) => (body += c));
++  req.on("end", () => {
++    const { query, variables = {} } = JSON.parse(body);
++    const op = /(?:query|mutation)\s+(\w+)/.exec(query)?.[1];
++    const handler = handlers[op];
++    res.writeHead(200, { "Content-Type": "application/json" });
++    if (!handler) return res.end(JSON.stringify({ errors: [{ message: `Mock has no handler for ${op}` }] }));
++    res.end(JSON.stringify({ data: handler(variables) }));
++  });
++}).listen(PORT, () => console.log(`Storefront mock on ${ORIGIN}/graphql`));
+diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
+index b1d16fe..ac18264 100644
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -175,8 +175,8 @@ importers:
+         specifier: ^4.0.3
+         version: 4.0.3
+       next:
+-        specifier: 16.4.0
+-        version: 16.4.0(@babel/core@7.29.7(supports-color@7.2.0))(@types/node@20.19.43)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
++        specifier: 16.4.6
++        version: 16.4.6(@babel/core@7.29.7(supports-color@7.2.0))(@types/node@20.19.43)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
+       next-mdx-remote:
+         specifier: ^6.0.0
+         version: 6.0.0(@types/react@19.3.0)(react@19.3.0)(supports-color@7.2.0)
+@@ -189,9 +189,12 @@ importers:
+       resend:
+         specifier: ^6.33.0
+         version: 6.33.0
++      server-only:
++        specifier: ^0.0.1
++        version: 0.0.1
+       zod:
+-        specifier: ^4.6.5
+-        version: 4.6.5
++        specifier: ^4.6.7
++        version: 4.6.7
+     devDependencies:
+       '@tailwindcss/turbopack':
+         specifier: ^4
+@@ -212,8 +215,8 @@ importers:
+         specifier: ^9
+         version: 9.39.5(jiti@2.7.0)(supports-color@7.2.0)
+       eslint-config-next:
+-        specifier: 16.4.0
+-        version: 16.4.0(@typescript-eslint/parser@8.71.1(eslint@9.39.5(jiti@2.7.0)(supports-color@7.2.0))(supports-color@7.2.0)(typescript@5.9.3))(eslint@9.39.5(jiti@2.7.0)(supports-color@7.2.0))(supports-color@7.2.0)(typescript@5.9.3)
++        specifier: 16.4.6
++        version: 16.4.6(@typescript-eslint/parser@8.71.1(eslint@9.39.5(jiti@2.7.0)(supports-color@7.2.0))(supports-color@7.2.0)(typescript@5.9.3))(eslint@9.39.5(jiti@2.7.0)(supports-color@7.2.0))(supports-color@7.2.0)(typescript@5.9.3)
+       tailwindcss:
+         specifier: ^4
+         version: 4.3.3
+@@ -564,60 +567,60 @@ packages:
+       '@emnapi/core': ^1.7.1 || ^2.0.0-alpha.4
+       '@emnapi/runtime': ^1.7.1 || ^2.0.0-alpha.4
+ 
+-  '@next/env@16.4.0':
+-    resolution: {integrity: sha512-pyLlT5oafGlX8X7xjgGNXz5dNIDSxREm+qD6i9VLSZiZFopA/XWl8NM/KPmLx/8EG/++c49iid3gNWSQW1+2dQ==}
++  '@next/env@16.4.6':
++    resolution: {integrity: sha512-SunBjJ6t+oBtecS3dTjdVuMhUogP5wD/vrGL5EVuQYM1iS4O5ilL51HkiJ3sPjMzRHiCChvr4dbaSJbR7F3lxA==}
+ 
+-  '@next/eslint-plugin-next@16.4.0':
+-    resolution: {integrity: sha512-ffeflB/dL8RrvWejQximw01pOpKHN692Y3FjDB82DCd0YVvXvBD6vY7mcZp27yvSVFVM6wA73xVodEKF4spizA==}
++  '@next/eslint-plugin-next@16.4.6':
++    resolution: {integrity: sha512-HdqERVOafOD8JaUSAkwf9aSu/1rsHlkN8C5GcXYBH3C/z1MxBhZFxB5rz/xqMMRiIj7r9tIv8OCLQ9JWUxCvWA==}
+ 
+-  '@next/swc-darwin-arm64@16.4.0':
+-    resolution: {integrity: sha512-yyZ+9MgViAKLLb5l1gPBGjRwnq3teNLb5Zx6JEw8LzNSTjlsnp+baUHFxTgl7PpjCmKf48VQfyipG1eBflb48Q==}
++  '@next/swc-darwin-arm64@16.4.6':
++    resolution: {integrity: sha512-kJ4VVZkley17xKaJx72QN2IBqjrj7zenCQZaUF0l9ShS/1Mt2kW4+Z5KGG6vgr3L/J562xTOizVyM1iA/u5nlg==}
+     engines: {node: '>= 10'}
+     cpu: [arm64]
+     os: [darwin]
+ 
+-  '@next/swc-darwin-x64@16.4.0':
+-    resolution: {integrity: sha512-RePEEejEj1Auf5s9qEcG0JbcDP3ceNUS/ofNX8AhxzgIjTVlZIHMatlp16YplcSMpsVo/ZMQHJTjbMYJznjGUg==}
++  '@next/swc-darwin-x64@16.4.6':
++    resolution: {integrity: sha512-eIPGZIqC+8JKaeZmvnCANJQF4xWkkHqSnAAajtFxgwDMAOnCgxNvP52SeWZ41PyVwoe+Le/NQuZSaQ8j7YshSA==}
+     engines: {node: '>= 10'}
+     cpu: [x64]
+     os: [darwin]
+ 
+-  '@next/swc-linux-arm64-gnu@16.4.0':
+-    resolution: {integrity: sha512-HhsyCqd+NpmvDDVY/LqkAN24f+QVvXh3ie+PfcwKinWL2Mu826JymQxJXGjAIfmJ4VlHjp4Pe/nZtXtUoEMAqw==}
++  '@next/swc-linux-arm64-gnu@16.4.6':
++    resolution: {integrity: sha512-9nI6O8vvczH2D9ZNdMGqb/3NuT15T9ksOZnAmx9/gjF2cOi74+xxyf1Hk96uIMfm14c9y6wHeBq6SH8g6udvcA==}
+     engines: {node: '>= 10'}
+     cpu: [arm64]
+     os: [linux]
+     libc: [glibc]
+ 
+-  '@next/swc-linux-arm64-musl@16.4.0':
+-    resolution: {integrity: sha512-sN9Pf+Zh+RpZAOmbR7d8KAA8T61CVhawtbEJ2Bk6QrRzx6Z/6haaF4UiwBzytM96GRRRWZh9/WALIEO3npMamA==}
++  '@next/swc-linux-arm64-musl@16.4.6':
++    resolution: {integrity: sha512-7/qPhTxDp2ScluOJOhLuhWmlA17o1yZ0SIgpISBCpBxXgtnK4+KGywBpFkfLPiU1rnSM1faFGzYkH6i7JdTrqA==}
+     engines: {node: '>= 10'}
+     cpu: [arm64]
+     os: [linux]
+     libc: [musl]
+ 
+-  '@next/swc-linux-x64-gnu@16.4.0':
+-    resolution: {integrity: sha512-D5M5xLWQVd1CvR+L7BickM1weRfmM41x3L1NWcnKY/oyJJqr1qwaCgmu3dMAhLBOMdZwSuDCRV6DJRRpiUkbDQ==}
++  '@next/swc-linux-x64-gnu@16.4.6':
++    resolution: {integrity: sha512-oOpbNa8XOW1qCGd9VvzC4fbkkRxEls7/WI6tz+YHC0xRA7KpV1U7DrAnCPjzVyOk/karzWEepCOcTIDmwK8FwQ==}
+     engines: {node: '>= 10'}
+     cpu: [x64]
+     os: [linux]
+     libc: [glibc]
+ 
+-  '@next/swc-linux-x64-musl@16.4.0':
+-    resolution: {integrity: sha512-8d5WLS6a9YalqpOgXdlbvonFu+sIgjA+CO6tGzetrpPVcUL56foa7B7664h41rAlbLi5fJwK4vWji3zf4QDy+w==}
++  '@next/swc-linux-x64-musl@16.4.6':
++    resolution: {integrity: sha512-aM8CZ+OR2EwXaAYw7KGkW2GDmNDsLBIRe1MMRZCJPTdw/xhTD0IMUVO4sf3KqrzuRouGzwwLZn34+gFeVXiUQA==}
+     engines: {node: '>= 10'}
+     cpu: [x64]
+     os: [linux]
+     libc: [musl]
+ 
+-  '@next/swc-win32-arm64-msvc@16.4.0':
+-    resolution: {integrity: sha512-sQuOIiW3snb48UwrBcDMvFA/u03qtw2LeuSIxFIQ9AJuW9UG/4Ddsfo+eV73PnZwBhyncMtsKVh7PrzMol2/fA==}
++  '@next/swc-win32-arm64-msvc@16.4.6':
++    resolution: {integrity: sha512-U0p7/tEtqvHX2crhd841CDwKtp5CFkKXVjOhmfccR3Pvp64sj8KBwRqsvltqLOwVBbj0NtkxwXSDpEHYGbxeXQ==}
+     engines: {node: '>= 10'}
+     cpu: [arm64]
+     os: [win32]
+ 
+-  '@next/swc-win32-x64-msvc@16.4.0':
+-    resolution: {integrity: sha512-6/33lCuxpdHUy27RegyGM/5uTpF7YZd3UR4D0gpkOA/tWY5YR7msbQjqPgCZmSmxrrTLGCXYA4A8vT2H5DPGTQ==}
++  '@next/swc-win32-x64-msvc@16.4.6':
++    resolution: {integrity: sha512-3ZG15/5WIdlTQsIEvc9sPTTSL5XFrlLklIKmfF4fwsDnoAhu6NcBDXsk3mbGxNyo6aVLEGex+fHCv2MahY7a9g==}
+     engines: {node: '>= 10'}
+     cpu: [x64]
+     os: [win32]
+@@ -1273,8 +1276,8 @@ packages:
+     resolution: {integrity: sha512-TtpcNJ3XAzx3Gq8sWRzJaVajRs0uVxA2YAkdb1jm2YkPz4G6egUFAyA3n5vtEIZefPk5Wa4UXbKuS5fKkJWdgA==}
+     engines: {node: '>=10'}
+ 
+-  eslint-config-next@16.4.0:
+-    resolution: {integrity: sha512-2RHLYswzc+hNRktWAjIL6XAvwb1cKcjLawJ5KWywAxn/JivNHtG42ZigL1yobVXDqsimuuL2F9jcEcnHFzbppQ==}
++  eslint-config-next@16.4.6:
++    resolution: {integrity: sha512-IBGGrVf9E6pL0NGL0hmeicVGeSyv1VEzIWq6IecDqkw+YFByhEtDJS9u1r6s6a1VxK6rssh69KyNFQUgfaacqw==}
+     peerDependencies:
+       eslint: '>=9.0.0'
+       typescript: '>=3.3.1'
+@@ -2064,8 +2067,8 @@ packages:
+     peerDependencies:
+       react: '>=16'
+ 
+-  next@16.4.0:
+-    resolution: {integrity: sha512-N2C+9q89Z/oLrsepSRS4jRMtwmUZAoZuAHU0e9T6+sAB5DdhADmrnOW+zjYijlrYFmVfmQhGVGy9eMFoB7UgKg==}
++  next@16.4.6:
++    resolution: {integrity: sha512-QZJiYhaZLJMo2KpkQGQIwvmd79WVsAWeYIU554a8d7zArS3si/IRy3lBNV/rtYhE70oLwdLYhPAXLPx8HwcwtA==}
+     engines: {node: '>=20.9.0'}
+     hasBin: true
+     peerDependencies:
+@@ -2300,6 +2303,9 @@ packages:
+     engines: {node: '>=10'}
+     hasBin: true
+ 
++  server-only@0.0.1:
++    resolution: {integrity: sha512-qepMx2JxAa5jjfzxG79yPPq+8BuFToHd1hm7kI+Z4zAq1ftQiP7HcxMhDDItrbtwVeLg/cY2JnKnrcFkmiswNA==}
++
+   set-function-length@1.2.2:
+     resolution: {integrity: sha512-pgRc4hJ4/sNjWCSS9AmnS40x3bNMDTknHgL5UaMBTMyJnU90EgWh1Rz+MC9eFu4BuN/UwZjKQuY/1v3rM7HMfg==}
+     engines: {node: '>= 0.4'}
+@@ -2594,8 +2600,8 @@ packages:
+     peerDependencies:
+       zod: ^3.25.0 || ^4.0.0
+ 
+-  zod@4.6.5:
+-    resolution: {integrity: sha512-v5l/aFXZQeai4awLbOpSoHecE9UiMrnfx75tEXLjNonXVARxQ5mOeipTjROUchszUNCqnE+hqAMujRsRHsut2Q==}
++  zod@4.6.7:
++    resolution: {integrity: sha512-g8W2D2kU6a8untc053fX1uVBKzM7yqAxW/3zwk83+6RyF2+SKOuV+c0wBDhUwzV1PaGapmZH+rmcUzPf+3CGwg==}
+ 
+   zwitch@2.0.4:
+     resolution: {integrity: sha512-bXE4cR/kVZhKZX/RjPEflHaKVhUVl85noU3v6b8apfQEc1x4A+zBxjZ4lN8LqGd6WZ3dl98pY4o717VFmoPp+A==}
+@@ -2961,37 +2967,37 @@ snapshots:
+       '@tybys/wasm-util': 0.10.4
+     optional: true
+ 
+-  '@next/env@16.4.0': {}
++  '@next/env@16.4.6': {}
+ 
+-  '@next/eslint-plugin-next@16.4.0(eslint@9.39.5(jiti@2.7.0)(supports-color@7.2.0))':
++  '@next/eslint-plugin-next@16.4.6(eslint@9.39.5(jiti@2.7.0)(supports-color@7.2.0))':
+     dependencies:
+       '@eslint-community/eslint-utils': 4.9.1(eslint@9.39.5(jiti@2.7.0)(supports-color@7.2.0))
+       fast-glob: 3.3.1
+     transitivePeerDependencies:
+       - eslint
+ 
+-  '@next/swc-darwin-arm64@16.4.0':
++  '@next/swc-darwin-arm64@16.4.6':
+     optional: true
+ 
+-  '@next/swc-darwin-x64@16.4.0':
++  '@next/swc-darwin-x64@16.4.6':
+     optional: true
+ 
+-  '@next/swc-linux-arm64-gnu@16.4.0':
++  '@next/swc-linux-arm64-gnu@16.4.6':
+     optional: true
+ 
+-  '@next/swc-linux-arm64-musl@16.4.0':
++  '@next/swc-linux-arm64-musl@16.4.6':
+     optional: true
+ 
+-  '@next/swc-linux-x64-gnu@16.4.0':
++  '@next/swc-linux-x64-gnu@16.4.6':
+     optional: true
+ 
+-  '@next/swc-linux-x64-musl@16.4.0':
++  '@next/swc-linux-x64-musl@16.4.6':
+     optional: true
+ 
+-  '@next/swc-win32-arm64-msvc@16.4.0':
++  '@next/swc-win32-arm64-msvc@16.4.6':
+     optional: true
+ 
+-  '@next/swc-win32-x64-msvc@16.4.0':
++  '@next/swc-win32-x64-msvc@16.4.6':
+     optional: true
+ 
+   '@nodelib/fs.scandir@2.1.5':
+@@ -3695,9 +3701,9 @@ snapshots:
+ 
+   escape-string-regexp@4.0.0: {}
+ 
+-  eslint-config-next@16.4.0(@typescript-eslint/parser@8.71.1(eslint@9.39.5(jiti@2.7.0)(supports-color@7.2.0))(supports-color@7.2.0)(typescript@5.9.3))(eslint@9.39.5(jiti@2.7.0)(supports-color@7.2.0))(supports-color@7.2.0)(typescript@5.9.3):
++  eslint-config-next@16.4.6(@typescript-eslint/parser@8.71.1(eslint@9.39.5(jiti@2.7.0)(supports-color@7.2.0))(supports-color@7.2.0)(typescript@5.9.3))(eslint@9.39.5(jiti@2.7.0)(supports-color@7.2.0))(supports-color@7.2.0)(typescript@5.9.3):
+     dependencies:
+-      '@next/eslint-plugin-next': 16.4.0(eslint@9.39.5(jiti@2.7.0)(supports-color@7.2.0))
++      '@next/eslint-plugin-next': 16.4.6(eslint@9.39.5(jiti@2.7.0)(supports-color@7.2.0))
+       eslint: 9.39.5(jiti@2.7.0)(supports-color@7.2.0)
+       eslint-import-resolver-node: 0.3.10(supports-color@7.2.0)
+       eslint-import-resolver-typescript: 3.10.1(eslint-plugin-import@2.32.0)(eslint@9.39.5(jiti@2.7.0)(supports-color@7.2.0))(supports-color@7.2.0)
+@@ -3803,8 +3809,8 @@ snapshots:
+       '@babel/parser': 7.29.9
+       eslint: 9.39.5(jiti@2.7.0)(supports-color@7.2.0)
+       hermes-parser: 0.25.1
+-      zod: 4.6.5
+-      zod-validation-error: 4.0.2(zod@4.6.5)
++      zod: 4.6.7
++      zod-validation-error: 4.0.2(zod@4.6.7)
+     transitivePeerDependencies:
+       - supports-color
+ 
+@@ -4785,9 +4791,9 @@ snapshots:
+       - '@types/react'
+       - supports-color
+ 
+-  next@16.4.0(@babel/core@7.29.7(supports-color@7.2.0))(@types/node@20.19.43)(react-dom@19.3.0(react@19.3.0))(react@19.3.0):
++  next@16.4.6(@babel/core@7.29.7(supports-color@7.2.0))(@types/node@20.19.43)(react-dom@19.3.0(react@19.3.0))(react@19.3.0):
+     dependencies:
+-      '@next/env': 16.4.0
++      '@next/env': 16.4.6
+       '@swc/helpers': 0.5.23
+       baseline-browser-mapping: 2.11.28
+       caniuse-lite: 1.0.30001815
+@@ -4796,14 +4802,14 @@ snapshots:
+       react-dom: 19.3.0(react@19.3.0)
+       styled-jsx: 5.1.6(@babel/core@7.29.7(supports-color@7.2.0))(react@19.3.0)
+     optionalDependencies:
+-      '@next/swc-darwin-arm64': 16.4.0
+-      '@next/swc-darwin-x64': 16.4.0
+-      '@next/swc-linux-arm64-gnu': 16.4.0
+-      '@next/swc-linux-arm64-musl': 16.4.0
+-      '@next/swc-linux-x64-gnu': 16.4.0
+-      '@next/swc-linux-x64-musl': 16.4.0
+-      '@next/swc-win32-arm64-msvc': 16.4.0
+-      '@next/swc-win32-x64-msvc': 16.4.0
++      '@next/swc-darwin-arm64': 16.4.6
++      '@next/swc-darwin-x64': 16.4.6
++      '@next/swc-linux-arm64-gnu': 16.4.6
++      '@next/swc-linux-arm64-musl': 16.4.6
++      '@next/swc-linux-x64-gnu': 16.4.6
++      '@next/swc-linux-x64-musl': 16.4.6
++      '@next/swc-win32-arm64-msvc': 16.4.6
++      '@next/swc-win32-x64-msvc': 16.4.6
+       sharp: 0.35.5(@types/node@20.19.43)
+     transitivePeerDependencies:
+       - '@babel/core'
+@@ -5079,6 +5085,8 @@ snapshots:
+ 
+   semver@7.8.5: {}
+ 
++  server-only@0.0.1: {}
++
+   set-function-length@1.2.2:
+     dependencies:
+       define-data-property: 1.1.4
+@@ -5508,10 +5516,10 @@ snapshots:
+ 
+   yocto-queue@0.1.0: {}
+ 
+-  zod-validation-error@4.0.2(zod@4.6.5):
++  zod-validation-error@4.0.2(zod@4.6.7):
+     dependencies:
+-      zod: 4.6.5
++      zod: 4.6.7
+ 
+-  zod@4.6.5: {}
++  zod@4.6.7: {}
+ 
+   zwitch@2.0.4: {}
+-- 
+2.43.0
+
