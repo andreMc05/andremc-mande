@@ -60,7 +60,14 @@ export function SiteFooter() {
       </div>
       <div className="page-shell border-t border-line/50 py-4 text-xs text-ink-muted">
         <p className="m-0">
-          © 2026 {siteConfig.name}.{" "}
+          © 2026 Andre Mc Made Creation LLC.{" "}
+          <a
+            href="mailto:andremcgruder@andremcmade.com"
+            className="hover:text-lake"
+          >
+            andremcgruder@andremcmade.com
+          </a>
+          {" · "}
           <Link href="/shop/policies/privacy-policy" className="hover:text-lake">
             Privacy
           </Link>{" "}
